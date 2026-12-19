@@ -51,3 +51,26 @@ def test_beep_uses_the_player_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(calls) == 1
     assert calls[0][0] == "/usr/bin/paplay"
     assert calls[0][1].endswith(".wav")
+
+
+def test_windows_beep_uses_synchronous_snd_memory_not_async(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    recorded: list[tuple[bytes, int]] = []
+    fake_winsound = types.SimpleNamespace(
+        SND_MEMORY=4,
+        SND_ASYNC=1,
+        SND_NODEFAULT=2,
+        PlaySound=lambda data, flags: recorded.append((data, flags)),
+    )
+    monkeypatch.setattr(app.sys, "platform", "win32")
+    monkeypatch.setitem(app.sys.modules, "winsound", fake_winsound)
+    app._TONE_CACHE.clear()
+    app._beep_sync("start")
+    app._beep_sync("lock")
+    assert len(recorded) == 2
+    for data, flags in recorded:
+        assert data.startswith(b"RIFF")
+        assert flags & fake_winsound.SND_MEMORY
+        assert not (flags & fake_winsound.SND_ASYNC)
+

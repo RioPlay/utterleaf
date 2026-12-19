@@ -25,7 +25,7 @@ from utterleaf.hardware import (
 )
 
 CPU = Accelerator("cpu", "CPU", "ctranslate2", True)
-from utterleaf.models import ensure_ct2, ensure_ov
+from utterleaf.models import ONNX_REPOS, ensure_ct2, ensure_onnx, ensure_ov, is_onnx_model
 
 log = logging.getLogger("utterleaf")
 
@@ -94,6 +94,51 @@ def loaded_model_token(cfg: Config) -> str | None:
     return token
 
 
+import re
+
+_YOUTUBE_OUTRO_SENTENCE = re.compile(
+    r"^(?:thank you(?: so much)? for (?:watching|listening)|"
+    r"thanks(?: so much)? for (?:watching|listening)|"
+    r"see you (?:in the )?next (?:time|video|one)|"
+    r"please subscribe|like and subscribe|subscribe|"
+    r"bye[\s-]*bye|bye|subtitles by [^\n]+)$",
+    re.IGNORECASE,
+)
+
+
+def _is_youtube_outro_text(text: str) -> bool:
+    """True when every sentence in ``text`` is a known Whisper YouTube outro tick."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    sentences = [s.strip(" .!?,;:-") for s in re.split(r"[.!?\n]+", stripped) if s.strip(" .!?,;:-")]
+    if not sentences:
+        return False
+    # Require at least one unmistakable outro marker (never drop a standalone "Bye.")
+    has_outro = any(
+        re.search(r"for watching|for listening|see you next|subscribe|subtitles by|bye[\s-]*bye", s, re.IGNORECASE)
+        for s in sentences
+    )
+    return has_outro and all(_YOUTUBE_OUTRO_SENTENCE.match(s) for s in sentences)
+
+
+def _is_silence_hallucination(segment) -> bool:
+    """Drop Whisper segments that are almost certainly silence/YouTube outro hallucinations."""
+    text = getattr(segment, "text", "") or ""
+    if _is_youtube_outro_text(text):
+        return True
+    no_speech = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
+    avg_logprob = float(getattr(segment, "avg_logprob", 0.0) or 0.0)
+    compression = float(getattr(segment, "compression_ratio", 0.0) or 0.0)
+    if no_speech >= 0.55:
+        return True
+    if no_speech >= 0.40 and avg_logprob < -0.85:
+        return True
+    if compression >= 2.35:
+        return True
+    return False
+
+
 class CTranslateEngine:
     def __init__(self, model) -> None:
         self.model = model
@@ -132,15 +177,18 @@ class CTranslateEngine:
         prompt = _dictionary_prompt()
         kwargs = {
             "language": language,
-            "vad_filter": seconds >= 1.4,
+            "vad_filter": seconds >= 0.8,
             "beam_size": 5,
             "condition_on_previous_text": False,
+            "no_repeat_ngram_size": 3,
+            "repetition_penalty": 1.1,
+            "compression_ratio_threshold": 2.1,
         }
         if prompt:
             kwargs["initial_prompt"] = prompt
         with _infer_lock:
             segments, _info = self.model.transcribe(audio, **kwargs)
-            parts = [segment.text for segment in segments]
+            parts = [segment.text for segment in segments if not _is_silence_hallucination(segment)]
         return " ".join(part.strip() for part in parts if part and part.strip()).strip()
 
 
@@ -154,9 +202,8 @@ def clear_final() -> None:
 
 
 def peek_engine():
-    """Cached engine, or None. Preview uses this so a draft never calls pick() or loads."""
-    with _lock:
-        return _engine
+    """Cached engine, or None. Lock-free read so preview never blocks on model load."""
+    return _engine
 
 
 def transcribe_preview(audio: np.ndarray, cfg: Config) -> str:
@@ -188,6 +235,188 @@ def transcribe_preview(audio: np.ndarray, cfg: Config) -> str:
     finally:
         _infer_lock.release()
     return " ".join(part.strip() for part in parts if part and part.strip()).strip()
+
+
+def transcribe_stream(
+    audio: np.ndarray,
+    cfg: Config,
+    *,
+    initial_prompt: str = "",
+):
+    """Fast incremental word-timestamped decode for background live streaming.
+
+    Returns ``None`` when skipped (final requested, no engine, or lock busy),
+    ``[]`` for genuine silence/empty speech, or a list of ``StreamWord``.
+    """
+    from utterleaf.streaming import StreamWord
+
+    if _final_requested.is_set():
+        return None
+    if audio.size < int(16000 * 0.35):
+        return None
+    # DC-removed RMS + peak check prevents clicks or DC bias from hallucinating speech.
+    centered = audio - float(np.mean(audio))
+    rms = float(np.sqrt(np.mean(np.square(centered, dtype=np.float32))))
+    peak = float(np.max(np.abs(centered)))
+    if rms < 0.003 and peak < 0.015:
+        return []
+    engine = peek_engine()
+    if isinstance(engine, OnnxAsrEngine):
+        if not _infer_lock.acquire(blocking=False):
+            return None
+        try:
+            if _final_requested.is_set():
+                return None
+            return engine.stream_words(audio)
+        finally:
+            _infer_lock.release()
+    if not isinstance(engine, CTranslateEngine):
+        return None
+    language = None if cfg.language.lower() in {"auto", ""} else cfg.language
+    if not _infer_lock.acquire(blocking=False):
+        return None
+    try:
+        if _final_requested.is_set():
+            return None
+        kwargs = {
+            "language": language,
+            "vad_filter": audio.size >= int(16000 * 0.5),
+            "beam_size": 1,
+            "word_timestamps": True,
+            "condition_on_previous_text": False,
+            "no_repeat_ngram_size": 3,
+            "repetition_penalty": 1.1,
+            "compression_ratio_threshold": 2.1,
+        }
+        dict_hint = _dictionary_prompt().strip()
+        prompt_parts = [p for p in (dict_hint, initial_prompt.strip()) if p]
+        if prompt_parts:
+            kwargs["initial_prompt"] = " ".join(prompt_parts)
+        segments, _info = engine.model.transcribe(audio, **kwargs)
+        words: list[StreamWord] = []
+        for segment in segments:
+            if _final_requested.is_set():
+                return None
+            if _is_silence_hallucination(segment):
+                continue
+            seg_words = getattr(segment, "words", None)
+            if seg_words:
+                for w in seg_words:
+                    tok = getattr(w, "word", "") or ""
+                    if tok.strip():
+                        words.append(StreamWord(tok.strip(), float(w.start), float(w.end)))
+        return words
+    finally:
+        _infer_lock.release()
+
+
+def _tokens_to_stream_words(tokens, timestamps, end_timestamps, duration: float):
+    """Group SentencePiece subword tokens and timestamps into whole StreamWord items."""
+    from utterleaf.streaming import StreamWord
+
+    if not tokens or not timestamps:
+        return []
+    words: list[StreamWord] = []
+    cur_text = ""
+    cur_start = 0.0
+    cur_end = 0.0
+    n = min(len(tokens), len(timestamps))
+    ends = end_timestamps if end_timestamps and len(end_timestamps) >= n else None
+    for i in range(n):
+        raw_tok = str(tokens[i] or "")
+        if not raw_tok:
+            continue
+        ts = max(0.0, float(timestamps[i]))
+        te = float(ends[i]) if ends is not None else (
+            float(timestamps[i + 1]) if i + 1 < n else max(ts + 0.08, duration)
+        )
+        te = max(ts, min(te, duration + 0.1))
+        starts_word = raw_tok.startswith((" ", "\u2581"))
+        piece = raw_tok.lstrip(" \u2581")
+        if not piece:
+            continue
+        if starts_word or not cur_text:
+            if cur_text:
+                words.append(StreamWord(cur_text, cur_start, cur_end))
+            cur_text = piece
+            cur_start = ts
+            cur_end = te
+        else:
+            cur_text += piece
+            cur_end = max(cur_end, te)
+    if cur_text:
+        words.append(StreamWord(cur_text, cur_start, cur_end))
+    return words
+
+
+class OnnxAsrEngine:
+    """Offline ONNX Runtime ASR engine (NVIDIA Parakeet TDT v2 / v3, CC-BY-4.0)."""
+
+    def __init__(self, model) -> None:
+        self.model = model
+        self.ts_model = model.with_timestamps()
+
+    def transcribe(self, audio: np.ndarray, cfg: Config) -> str:  # noqa: ARG002
+        buf = np.ascontiguousarray(audio, dtype=np.float32)
+        if buf.size == 0:
+            return ""
+        centered = buf - float(np.mean(buf))
+        rms = float(np.sqrt(np.mean(np.square(centered, dtype=np.float32))))
+        peak = float(np.max(np.abs(centered)))
+        if rms < 0.002 and peak < 0.01:
+            return ""
+        with _infer_lock:
+            result = self.model.recognize(buf, sample_rate=16000)
+        text = str(result or "").strip()
+        return "" if _is_youtube_outro_text(text) else text
+
+    def stream_words(self, audio: np.ndarray):
+        buf = np.ascontiguousarray(audio, dtype=np.float32)
+        duration = float(len(buf)) / 16000.0
+        res = self.ts_model.recognize(buf, sample_rate=16000)
+        tokens = getattr(res, "tokens", None) or []
+        timestamps = getattr(res, "timestamps", None) or []
+        end_timestamps = getattr(res, "end_timestamps", None)
+        return _tokens_to_stream_words(tokens, timestamps, end_timestamps, duration)
+
+    def transcribe_segments(self, audio: np.ndarray, cfg: Config, *, cancel=None,
+                            progress=None) -> Transcript:
+        def check_cancel():
+            if cancel is not None and cancel.is_set():
+                raise TranscriptionCancelled("File transcription cancelled")
+
+        check_cancel()
+        while not _infer_lock.acquire(timeout=0.1):
+            check_cancel()
+        try:
+            check_cancel()
+            buf = np.ascontiguousarray(audio, dtype=np.float32)
+            duration = float(len(buf)) / 16000.0
+            text = str(self.model.recognize(buf, sample_rate=16000) or "").strip()
+            check_cancel()
+            if progress is not None:
+                progress("recognizing", 1.0)
+            segs = (Segment(0.0, duration, text),) if text else ()
+            lang = None if cfg.language.lower() in {"auto", ""} else cfg.language
+            return Transcript(segs, lang)
+        finally:
+            _infer_lock.release()
+
+
+def _load_onnx(cfg: Config) -> OnnxAsrEngine:
+    import onnx_asr
+
+    name = resolve_name(cfg).lower()
+    model_id, _repo = ONNX_REPOS[name]
+    path = ensure_onnx(name, allow_network=cfg.allow_network)
+    # Dynamic INT8 Conformer-TDT ops have no CUDA kernels in ONNX Runtime —
+    # forcing CUDAExecutionProvider inserts 700+ CPU<->GPU Memcpy nodes and runs
+    # slower than CPU. CPUExecutionProvider runs Parakeet 0.6B INT8 at ~18-20x
+    # real time with zero VRAM and no CUDA DLL dependencies.
+    providers = ["CPUExecutionProvider"]
+    log.info("Loading ONNX %s (%s) on %s from %s", name, model_id, providers[0], path.name)
+    model = onnx_asr.load_model(model_id, path=str(path), quantization="int8", providers=providers)
+    return OnnxAsrEngine(model)
 
 
 class OpenVinoEngine:
@@ -250,6 +479,8 @@ def _load_ctranslate(cfg: Config, accel: Accelerator):
 def download_weights(cfg: Config) -> list[Path]:
     """Fetch any missing weights into the app model folder. Only network use."""
     name = resolve_name(cfg)
+    if is_onnx_model(name):
+        return [ensure_onnx(name, allow_network=True)]
     saved = [ensure_ct2(name, allow_network=True)]
     repo = ov_model_id(name)
     if repo is not None and openvino_available():
@@ -290,6 +521,15 @@ def load_model(cfg: Config, accel: Accelerator | None = None):
         # Clear before hardware selection or loading: either can fail, and a
         # failed replacement must not leave an older model marked ready.
         _engine_config_key = None
+        if is_onnx_model(name):
+            key = (name, "onnx", "onnx")
+            if _engine is not None and _engine_key == key:
+                _engine_config_key = config_key
+                return _engine
+            _engine = _load_onnx(cfg)
+            _engine_key = key
+            _engine_config_key = config_key
+            return _engine
         chosen = accel or pick(cfg)
         try:
             if chosen.backend == "openvino":

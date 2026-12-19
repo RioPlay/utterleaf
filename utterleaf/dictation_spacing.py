@@ -98,9 +98,22 @@ def prepare_delivery(text: str, *, previous_delivered: str = "",
     The trailing separator remains useful when that context later expires.
     Replacement/copy callers must choose their own verified destination first.
     """
-    if not text.strip() or not text_cleanup or code_mode:
+    if not text.strip() or not text_cleanup:
         return Delivery(text)
-    if command in {"discard", "replace"}:
+    if code_mode:
+        # Preserve literal code tokens and never append trailing spaces, but
+        # separate consecutive dictated takes when neither side has whitespace
+        # (e.g. two sentences dictated back-to-back into an IDE chat input).
+        if (
+            previous_delivered
+            and not previous_delivered[-1].isspace()
+            and not text[0].isspace()
+            and text[0] not in ",.;:!?)]}"
+            and (previous_delivered[-1] in ".!?" or previous_delivered[-1].isalnum())
+        ):
+            return Delivery(text, prefix=" ")
+        return Delivery(text)
+    if command in {"discard", "replace", "snippet", "casing"}:
         return Delivery(text)
     if command in {"bullets", "numbered", "paragraph", "newline", "heading"}:
         if command in {"bullets", "numbered", "heading"}:

@@ -13,7 +13,7 @@ from utterleaf.model_presentation import PUBLIC_MODEL_TOKENS, model_token
 
 EXPECTED_TOKENS = frozenset({
     "tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium",
-    "medium.en", "large-v3", "distil-small.en",
+    "medium.en", "large-v3", "distil-small.en", "parakeet-v2", "parakeet-v3",
 })
 GPU = Accelerator("gpu", "Private hardware name", "ctranslate2", True)
 

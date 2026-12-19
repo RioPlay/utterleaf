@@ -33,6 +33,7 @@ def tk_root():
 def window(monkeypatch, tk_root):
     monkeypatch.setattr("utterleaf.settings_ui.startup_enabled", lambda: False)
     monkeypatch.setattr("utterleaf.settings_ui.dictionary_text", lambda: "utter leaf = Utterleaf")
+    monkeypatch.setattr("utterleaf.settings_ui.snippets_text", lambda: "")
     root = tk.Toplevel(tk_root)
     root.withdraw()
     app = SettingsWindow(root, Config(), background=False)
@@ -91,7 +92,7 @@ def test_settings_lock_contention_is_reported_without_traceback(monkeypatch):
     errors = []
 
     class Contended:
-        def acquire(self, callback):
+        def acquire(self, callback, close_callback=None):
             raise RuntimeError("Settings is already opening or not responding. Try again shortly.")
 
     class Messages:
@@ -906,6 +907,7 @@ def test_reset_preserves_offline_and_clipboard_preferences(window, monkeypatch):
 def test_dictation_primary_controls_remain_readable_and_focusable(tk_root, monkeypatch, geometry, scale, error_text):
     monkeypatch.setattr("utterleaf.settings_ui.startup_enabled", lambda: False)
     monkeypatch.setattr("utterleaf.settings_ui.dictionary_text", lambda: "utter leaf = Utterleaf")
+    monkeypatch.setattr("utterleaf.settings_ui.snippets_text", lambda: "")
     baseline = float(tk_root.tk.call("tk", "scaling"))
     root = tk.Toplevel(tk_root)
     root.tk.call("tk", "scaling", baseline * scale)
@@ -1129,6 +1131,7 @@ def test_wide_page_width_is_capped_without_clipping_compact_controls(window):
 def test_reference_page_keyboard_scrolling_preserves_focus_and_drafts(tk_root, monkeypatch, scale):
     monkeypatch.setattr("utterleaf.settings_ui.startup_enabled", lambda: False)
     monkeypatch.setattr("utterleaf.settings_ui.dictionary_text", lambda: "utter leaf = Utterleaf")
+    monkeypatch.setattr("utterleaf.settings_ui.snippets_text", lambda: "")
     baseline = float(tk_root.tk.call("tk", "scaling"))
     root = tk.Toplevel(tk_root)
     root.tk.call("tk", "scaling", baseline * scale)
@@ -1370,6 +1373,7 @@ def test_rejected_page_scroll_preserves_pending_page_reset(window, native_contro
 def oversized_text_window(tk_root, monkeypatch, request):
     monkeypatch.setattr("utterleaf.settings_ui.startup_enabled", lambda: False)
     monkeypatch.setattr("utterleaf.settings_ui.dictionary_text", lambda: "utter leaf = Utterleaf")
+    monkeypatch.setattr("utterleaf.settings_ui.snippets_text", lambda: "")
     baseline = float(tk_root.tk.call("tk", "scaling"))
     root = tk.Toplevel(tk_root)
     root.tk.call("tk", "scaling", baseline * request.param)
@@ -1544,3 +1548,26 @@ def test_oversized_editor_cursor_follow_leaves_fitting_controls_unchanged(window
     window.root.update()
     assert window._reveal_text_cursor(SimpleNamespace(widget=window.nav["Vocabulary"])) is None
     assert window.canvas.yview() == pytest.approx(before)
+
+
+def test_record_hotkey_captures_combos_and_escape_cancels_without_closing(window):
+    from types import SimpleNamespace
+
+    window._toggle_record_hotkey()
+    assert window._recording_hotkey is True
+    assert window._on_hotkey_press(SimpleNamespace(keysym="Alt_L")) == "break"
+    assert window._on_hotkey_press(SimpleNamespace(keysym="z")) == "break"
+    assert window.vars["hotkey"].get() == "alt+z"
+    assert window._recording_hotkey is False
+
+    window._toggle_record_hotkey()
+    window._on_hotkey_press(SimpleNamespace(keysym="Control_L"))
+    window._on_hotkey_press(SimpleNamespace(keysym="Win_L"))
+    window._on_hotkey_release(SimpleNamespace(keysym="Win_L"))
+    assert window.vars["hotkey"].get() == "ctrl+win"
+    assert window._recording_hotkey is False
+
+    window._toggle_record_hotkey()
+    assert window._on_escape() == "break"
+    assert window._recording_hotkey is False
+    assert not window.closed

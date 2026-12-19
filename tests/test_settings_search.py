@@ -65,9 +65,9 @@ def _assert_in_view(window, widget):
 
 
 def test_index_covers_preferences_and_five_primary_destinations(window):
-    expected = set(window.vars) | {"names"}
+    expected = set(window.vars) | {"names", "snippets"}
     assert expected <= set(window.search_targets)
-    assert len(expected) == 21
+    assert len(expected) == 23
     assert set(window.search_targets) == expected | {f"page:{name}" for name in window.nav}
     assert len(window.nav) == 5
     for key, target in window.search_targets.items():

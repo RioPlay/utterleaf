@@ -13,6 +13,7 @@ from utterleaf.hotkey import parse_hotkey
 from utterleaf.polish import save_dictionary
 from utterleaf.languages import language_supported, normalize_language
 from utterleaf.model_selection import model_language_compatible
+from utterleaf.snippets import save_snippets, validate_snippets_text
 from utterleaf.startup import set_enabled as set_startup
 
 _HOTKEY_CHOICES = (
@@ -34,6 +35,7 @@ def hotkey_presets() -> tuple[tuple[str, str], ...]:
 
 MODE_PRESETS = (
     ("Hold to talk", "hold"),
+    ("Hold or tap to lock", "hybrid"),
     ("Press to start / stop", "toggle"),
 )
 
@@ -91,8 +93,10 @@ def apply_form(
     indicator: bool,
     start_at_login: bool,
     live_preview: bool | None = None,
+    live_typing: bool | None = None,
     microphone: str = "",
     names: str | None = None,
+    snippets: str | None = None,
     remove_fillers: bool | None = None,
     fix_corrections: bool | None = None,
     restore_clipboard: bool | None = None,
@@ -108,8 +112,8 @@ def apply_form(
         parse_hotkey(hotkey)
     except ValueError as exc:
         raise FormValidationError("hotkey", str(exc)) from exc
-    if mode not in {"hold", "toggle"}:
-        raise FormValidationError("mode", "Mode must be hold or toggle")
+    if mode not in {"hold", "toggle", "hybrid"}:
+        raise FormValidationError("mode", "Mode must be hold, toggle, or hybrid")
     if not model.strip():
         raise FormValidationError("model", "Choose a speech model.")
     if device.strip() not in {"auto", "cpu", "gpu", "npu"}:
@@ -146,6 +150,11 @@ def apply_form(
             parts = line.split("=", 1)
             if len(parts) != 2 or not all(part.strip() for part in parts):
                 raise FormValidationError("names", f"Vocabulary line {number}: use spoken = written.", line=number)
+    if snippets is not None:
+        try:
+            validate_snippets_text(snippets)
+        except ValueError as exc:
+            raise FormValidationError("snippets", str(exc)) from exc
     mic = microphone.strip()
     if mic in {SYSTEM_DEFAULT, ""}:
         mic = ""
@@ -159,6 +168,7 @@ def apply_form(
         "beep": beep,
         "indicator": indicator,
         "live_preview": cfg.live_preview if live_preview is None else live_preview,
+        "live_typing": cfg.live_typing if live_typing is None else live_typing,
         "microphone": mic,
         "remove_fillers": cfg.remove_fillers if remove_fillers is None else remove_fillers,
         "fix_corrections": cfg.fix_corrections if fix_corrections is None else fix_corrections,
@@ -173,6 +183,8 @@ def apply_form(
     steps = [("dictation settings", lambda: save(updated))]
     if names is not None:
         steps.append(("vocabulary", lambda: save_dictionary(names)))
+    if snippets is not None:
+        steps.append(("voice snippets", lambda: save_snippets(snippets)))
     steps.append(("start at login", lambda: set_startup(start_at_login)))
     saved = []
     for index, (label, action) in enumerate(steps):

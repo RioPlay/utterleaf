@@ -104,6 +104,8 @@ def _nvidia_pip_lib_dirs() -> list[Path]:
             "nvidia.cudnn",
             "nvidia.cuda_runtime",
             "nvidia.cuda_nvrtc",
+            "nvidia.cufft",
+            "nvidia.nvjitlink",
         ):
             spec = importlib.util.find_spec(mod)
             if spec is None or not spec.submodule_search_locations:

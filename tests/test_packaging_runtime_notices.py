@@ -63,7 +63,7 @@ def test_windows_spec_selects_python_runtime_dlls_and_rejects_missing_inputs(tmp
     api = ModuleType("PyInstaller.building.api")
     api.EXE = api.PYZ = api.COLLECT = lambda *_args, **_kwargs: None
     hooks = ModuleType("PyInstaller.utils.hooks")
-    hooks.collect_data_files = hooks.collect_dynamic_libs = hooks.copy_metadata = lambda *_args, **_kwargs: []
+    hooks.collect_data_files = hooks.collect_dynamic_libs = hooks.collect_submodules = hooks.copy_metadata = lambda *_args, **_kwargs: []
     for name in ("PyInstaller", "PyInstaller.building", "PyInstaller.utils"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     monkeypatch.setitem(sys.modules, "PyInstaller.building.api", api)
