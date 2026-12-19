@@ -527,6 +527,132 @@ def _windows_paste() -> str:
     return _windows_combo_status(ctrl=True, key="v")
 
 
+UTTERLEAF_INPUT_TAG = 0x55544C46  # "UTLF" tag so HotkeyWatcher ignores our synthetic keys
+
+
+def type_text(text: str, target=None, *, cancel: Callable[[], bool] | None = None) -> str:
+    """Type Unicode text directly into the focused Windows control via SendInput.
+
+    Uses Windows' unassigned VK_MENU_MASK (0xE8) before releasing Win/Alt so
+    the Start Menu never opens. Rejects unknown target 0 and honors ``cancel``.
+
+    Returns ``typed``, ``empty``, ``cancelled``, ``target``, ``failed``, or ``uncertain``.
+    """
+    if not text:
+        return "empty"
+    if _cancelled(cancel):
+        return "cancelled"
+    if target is not None:
+        if target == 0 or not same_target(target, foreground_id()):
+            return "target"
+    if sys.platform != "win32":
+        return "failed"
+
+    import ctypes
+    import struct
+
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    VK_MENU_MASK = 0xE8  # Unassigned VK; cancels Start Menu / Alt menu activation in win32k
+    WIN_VKS = (0x5B, 0x5C)  # VK_LWIN, VK_RWIN
+    ALT_VKS = (0xA4, 0xA5)  # VK_LMENU, VK_RMENU
+    OTHER_MOD_VKS = (
+        0xA2,  # VK_LCONTROL
+        0xA3,  # VK_RCONTROL
+        0xA0,  # VK_LSHIFT
+        0xA1,  # VK_RSHIFT
+    )
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = (
+            ("wVk", ctypes.c_ushort),
+            ("wScan", ctypes.c_ushort),
+            ("dwFlags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        )
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = (
+            ("uMsg", ctypes.c_ulong),
+            ("wParamL", ctypes.c_ushort),
+            ("wParamH", ctypes.c_ushort),
+        )
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = (
+            ("dx", ctypes.c_long),
+            ("dy", ctypes.c_long),
+            ("mouseData", ctypes.c_ulong),
+            ("dwFlags", ctypes.c_ulong),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", ctypes.c_size_t),
+        )
+
+    class _INNER(ctypes.Union):
+        _fields_ = (("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT))
+
+    class INPUT(ctypes.Structure):
+        _fields_ = (("type", ctypes.c_ulong), ("ii", _INNER))
+
+    user32 = ctypes.windll.user32
+
+    def _is_down(vk: int) -> bool:
+        return bool((user32.GetAsyncKeyState(vk) & 0x8000) or (user32.GetKeyState(vk) & 0x8000))
+
+    sequence = []
+    # Check Win/Alt modifiers first. Sending a bare Win or Alt KEYUP triggers
+    # the Windows Start Menu or menu bar, so tap VK_MENU_MASK (0xE8) BEFORE
+    # releasing Win/Alt so win32k cancels Start Menu activation deterministically.
+    held_menu_mods = [vk for vk in (*WIN_VKS, *ALT_VKS) if _is_down(vk)]
+    if held_menu_mods:
+        mask_down = INPUT(type=INPUT_KEYBOARD)
+        mask_down.ii.ki = KEYBDINPUT(VK_MENU_MASK, 0, 0, 0, UTTERLEAF_INPUT_TAG)
+        mask_up = INPUT(type=INPUT_KEYBOARD)
+        mask_up.ii.ki = KEYBDINPUT(VK_MENU_MASK, 0, KEYEVENTF_KEYUP, 0, UTTERLEAF_INPUT_TAG)
+        sequence.append(mask_down)
+        sequence.append(mask_up)
+        for vk in held_menu_mods:
+            rel = INPUT(type=INPUT_KEYBOARD)
+            rel.ii.ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, UTTERLEAF_INPUT_TAG)
+            sequence.append(rel)
+
+    # Release Ctrl/Shift modifiers so apps (Electron/Chromium/editors) don't
+    # swallow or misinterpret live Unicode characters while holding Ctrl+Win.
+    for vk in OTHER_MOD_VKS:
+        if _is_down(vk):
+            rel = INPUT(type=INPUT_KEYBOARD)
+            rel.ii.ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, UTTERLEAF_INPUT_TAG)
+            sequence.append(rel)
+
+    raw_utf16 = text.encode("utf-16-le")
+    code_units = struct.unpack(f"<{len(raw_utf16) // 2}H", raw_utf16)
+    for unit in code_units:
+        down = INPUT(type=INPUT_KEYBOARD)
+        down.ii.ki = KEYBDINPUT(0, unit, KEYEVENTF_UNICODE, 0, UTTERLEAF_INPUT_TAG)
+        up = INPUT(type=INPUT_KEYBOARD)
+        up.ii.ki = KEYBDINPUT(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, UTTERLEAF_INPUT_TAG)
+        sequence.append(down)
+        sequence.append(up)
+
+    if not sequence:
+        return "empty"
+    if _cancelled(cancel):
+        return "cancelled"
+    if target is not None and (target == 0 or not same_target(target, foreground_id())):
+        return "target"
+    array = (INPUT * len(sequence))(*sequence)
+    sent = user32.SendInput(
+        len(sequence), ctypes.byref(array), ctypes.sizeof(INPUT)
+    )
+    if sent == len(sequence):
+        return "uncertain" if _cancelled(cancel) else "typed"
+    if sent <= 0:
+        return "failed"
+    return "uncertain"
+
+
 def _terminate_helper(process) -> None:
     try:
         process.terminate()

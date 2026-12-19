@@ -37,6 +37,7 @@ SITE = site_packages()
 # context the license files themselves don't have (LGPL source offers, bundles).
 PACKAGES: list[tuple[str, str]] = [
     ("faster_whisper", "Includes the Silero VAD model; see the separate Silero entry."),
+    ("onnx_asr", "MIT. Local ONNX speech runtime (Parakeet TDT v2/v3); model weights download separately."),
     ("ctranslate2", "Native dependencies retain their own terms; see the component notices and provenance."),
     ("tokenizers", "Includes retained license texts for the reviewed native Rust dependency closure."),
     ("onnxruntime", "Includes the exact wheel's retained third-party notices."),

@@ -254,7 +254,7 @@ def transcribe_file(path: str | Path, cfg: Config, *, cancel=None, progress=None
     decoder frames/model segments; an active native model call cannot be interrupted.
     """
     from utterleaf.transcribe import (
-        CPU, CTranslateEngine, _cuda_runtime_error, load_model,
+        CPU, CTranslateEngine, OnnxAsrEngine, _cuda_runtime_error, load_model,
         mark_cuda_unusable, reset_engine,
     )
 
@@ -264,7 +264,7 @@ def transcribe_file(path: str | Path, cfg: Config, *, cancel=None, progress=None
     offline_cfg = replace(cfg, allow_network=False)
     engine = load_model(offline_cfg)
     _check_cancel(cancel)
-    if not isinstance(engine, CTranslateEngine):
+    if not isinstance(engine, (CTranslateEngine, OnnxAsrEngine)):
         raise RuntimeError("Timestamped file transcription requires the CPU or CUDA engine; select CPU in Settings")
     segments = []
     samples = 0

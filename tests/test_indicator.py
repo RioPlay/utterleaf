@@ -207,3 +207,91 @@ def test_close_terminates_only_its_unresponsive_child(monkeypatch):
     assert calls == ["wait", "terminate", "wait"]
     assert pill._proc is None
     assert not pill.enabled
+
+
+def test_waveform_heights_respond_to_voice_level() -> None:
+    from utterleaf.indicator import _waveform_heights
+
+    quiet = _waveform_heights(9, 0.0, 1.2, "listening")
+    loud = _waveform_heights(9, 0.85, 1.2, "listening")
+    assert len(quiet) == 9 and len(loud) == 9
+    assert all(0.14 <= v <= 1.0 for v in quiet)
+    assert all(0.14 <= v <= 1.0 for v in loud)
+    assert sum(loud) > sum(quiet) * 2.0
+
+    shimmer = _waveform_heights(9, 0.0, 0.7, "transcribing")
+    assert len(shimmer) == 9 and all(0.14 <= v <= 1.0 for v in shimmer)
+
+
+def test_render_pill_rgba_produces_valid_premultiplied_frames() -> None:
+    from utterleaf.indicator import _load_font, _render_pill_rgba, _waveform_heights
+
+    bg_cache: dict = {}
+    fonts = {"label": _load_font(13, bold=True), "caption": _load_font(12, bold=False)}
+    bars = _waveform_heights(9, 0.6, 0.5, "listening")
+
+    w, h, raw = _render_pill_rgba("listening", "Listening", "#E46962", "", bars, 0.5, 1.0, bg_cache, fonts)
+    assert (w, h) == (132, 54)
+    assert len(raw) == w * h * 4
+    assert any(raw[3::4])
+
+    # Active waveform states stay compact even when a caption is passed.
+    w2, h2, raw2 = _render_pill_rgba("listening", "Listening", "#E46962", "Hello world", bars, 0.5, 1.0, bg_cache, fonts)
+    assert (w2, h2) == (w, h) and len(raw2) == w2 * h2 * 4
+
+    # Error states expand to display the detail caption without clipping wide text.
+    we, he, rawe = _render_pill_rgba(
+        "no_mic", "Microphone unavailable", "#E46962", "W" * 90, bars, 0.5, 1.0, bg_cache, fonts
+    )
+    assert we > w and he >= 74 and len(rawe) == we * he * 4
+
+    # Locked hands-free state uses the same sleek compact waveform capsule.
+    wl, hl, rawl = _render_pill_rgba("locked", "Listening (locked)", "#2DD4BF", "", bars, 0.5, 1.0, bg_cache, fonts)
+    assert (wl, hl) == (w, h) and len(rawl) == wl * hl * 4
+
+    # Caption-less long error label widens to fit without clipping.
+    w_err, h_err, raw_err = _render_pill_rgba(
+        "no_mic", "Microphone unavailable", "#E46962", "", bars, 0.5, 1.0, bg_cache, fonts
+    )
+    assert w_err >= int(fonts["label"].getlength("Microphone unavailable")) + 48 + 24
+    assert len(raw_err) == w_err * h_err * 4
+
+    w3, h3, raw3 = _render_pill_rgba("pasted", "Pasted", "#6BCB8B", "", bars, 0.5, 0.8, bg_cache, fonts)
+    assert len(raw3) == w3 * h3 * 4
+
+
+def test_win32_static_toast_fades_out_to_hidden() -> None:
+    import sys
+    import time
+    import pytest
+    from utterleaf.indicator import Indicator
+
+    if sys.platform != "win32":
+        pytest.skip("Win32 layered pill test")
+    import ctypes
+
+    pill = Indicator()
+    pill.start()
+    try:
+        pill.set("pasted")
+        time.sleep(0.35)
+        pill.set("hide")
+        time.sleep(0.45)
+        # Verify the pill window actually finished fading out (IsWindowVisible == 0).
+        hwnd = ctypes.windll.user32.FindWindowW(None, "Utterleaf")
+        if hwnd:
+            assert ctypes.windll.user32.IsWindowVisible(hwnd) == 0
+    finally:
+        pill.close()
+
+
+def test_indicator_level_source_clamps_and_guards_errors() -> None:
+    from utterleaf.indicator import Indicator
+
+    pill = Indicator(level_source=lambda: 2.5)
+    assert pill._read_level() == 1.0
+    pill.set_level_source(lambda: -0.5)
+    assert pill._read_level() == 0.0
+    pill.set_level_source(lambda: 1 / 0)
+    assert pill._read_level() == 0.0
+

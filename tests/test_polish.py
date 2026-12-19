@@ -135,7 +135,7 @@ def test_inline_break_commands_do_not_run_in_literal_or_code_modes(options):
     result = polish_local(raw, vocab=[], **options)
     # Code mode's existing path punctuation removes spaces after dots; it must
     # still retain the spoken command words and add no line/paragraph breaks.
-    assert result.text == (raw if options.get("text_cleanup") is False else raw.replace(". ", "."))
+    assert result.text == raw
     assert result.command is None
 
 
@@ -679,3 +679,39 @@ def test_linux_editor_title_uses_application_suffix() -> None:
 
     assert infer_style("notes.txt - Visual Studio Code") == "code"
     assert infer_style("How to write code - Mozilla Firefox") != "code"
+
+
+def test_question_marks_multi_sentence_leads_and_tags() -> None:
+    # Model-emitted period on a question (including after an earlier statement) becomes '?'.
+    assert (
+        polish_local("Things seem weird. Is this a small whisper model issue.", vocab=[]).text
+        == "Things seem weird. Is this a small whisper model issue?"
+    )
+    assert polish_local("So, how does this work.", vocab=[], remove_fillers=False).text == "So, how does this work?"
+    assert polish_local("Hey, what model should I use.", vocab=[]).text == "Hey, what model should I use?"
+    assert polish_local("Wait, can we fix that", vocab=[]).text == "Wait, can we fix that?"
+    assert polish_local("That makes sense, right.", vocab=[]).text == "That makes sense, right?"
+    assert polish_local("It runs locally, isn't it.", vocab=[]).text == "It runs locally, isn't it?"
+    assert polish_local("Have you tried restarting it.", vocab=[]).text == "Have you tried restarting it?"
+
+    # Statements, imperatives, and clefts must NOT become questions.
+    for stmt in (
+        "What a great day.",
+        "When I click save, it works.",
+        "What we need is a plan.",
+        "Have a good day.",
+        "Do the dishes.",
+        "Will do.",
+    ):
+        assert polish_local(stmt, vocab=[]).text.endswith("."), stmt
+
+
+def test_t3_code_uses_prose_style_not_literal_code_mode() -> None:
+    from utterleaf.polish import infer_style
+
+    assert infer_style("t3-code.exe Utterleaf - T3 Code") == "default"
+    assert infer_style("T3 Code") == "default"
+    assert (
+        polish_local("is this working.", app_name="t3-code.exe T3 Code", vocab=[]).text
+        == "Is this working?"
+    )

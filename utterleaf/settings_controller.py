@@ -7,7 +7,7 @@ models, clipboard, or platform UI code.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import MISSING, asdict, dataclass, fields
 from typing import Callable, Mapping
 
 from utterleaf.config import Config
@@ -37,15 +37,23 @@ class SettingsDraft:
     speech_end_insert: bool
     start_at_login: bool
     names: str
+    live_typing: bool | None = None
+    snippets: str | None = None
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, object]) -> "SettingsDraft":
         """Copy one complete presentation snapshot and reject shape drift."""
 
-        expected = {field.name for field in fields(cls)}
+        all_fields = fields(cls)
+        required = {
+            field.name
+            for field in all_fields
+            if field.default is MISSING and field.default_factory is MISSING
+        }
+        allowed = {field.name for field in all_fields}
         supplied = set(values)
-        missing = sorted(expected - supplied)
-        unexpected = sorted(supplied - expected)
+        missing = sorted(required - supplied)
+        unexpected = sorted(supplied - allowed)
         if missing or unexpected:
             details = []
             if missing:
@@ -53,12 +61,16 @@ class SettingsDraft:
             if unexpected:
                 details.append(f"unexpected: {', '.join(unexpected)}")
             raise ValueError(f"Invalid Settings draft shape ({'; '.join(details)})")
-        return cls(**{name: values[name] for name in expected})
+        return cls(**{name: values[name] for name in supplied})
 
     def form_values(self) -> dict[str, object]:
         """Return an independent mapping accepted by ``settings.apply_form``."""
 
-        return asdict(self)
+        data = asdict(self)
+        for optional in ("live_typing", "snippets"):
+            if data[optional] is None:
+                data.pop(optional)
+        return data
 
 
 @dataclass(frozen=True)

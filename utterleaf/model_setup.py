@@ -14,7 +14,7 @@ from utterleaf.hardware import ov_model_id
 from utterleaf.model_selection import resolve_model_selection
 
 GUIDED_NAMES = frozenset({"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium",
-                          "medium.en", "large-v3", "distil-small.en"})
+                          "medium.en", "large-v3", "distil-small.en", "parakeet-v2", "parakeet-v3"})
 CT2_REQUIRED = ("model.bin", "config.json", "tokenizer.json")
 OV_REQUIRED = ("config.json", "generation_config.json", "openvino_encoder_model.xml",
                "openvino_encoder_model.bin", "openvino_decoder_model.xml", "openvino_decoder_model.bin",
@@ -51,9 +51,15 @@ def _usable(path: Path) -> bool:
 
 def inspect_model(name: str, backend: str = "ctranslate2") -> ModelAvailability:
     """Check required local files only; never initializes an engine or uses network."""
-    if name not in GUIDED_NAMES or backend not in {"ctranslate2", "openvino"}:
+    if name not in GUIDED_NAMES or backend not in {"ctranslate2", "openvino", "onnx"}:
         return ModelAvailability(name, backend, "unsupported", None)
-    if backend == "openvino":
+    if models.is_onnx_model(name):
+        if backend != "onnx":
+            return ModelAvailability(name, backend, "unsupported", None)
+        path, required = models.onnx_dir(name), models.ONNX_REQUIRED_FILES
+    elif backend == "onnx":
+        return ModelAvailability(name, backend, "unsupported", None)
+    elif backend == "openvino":
         repo = ov_model_id(name)
         if repo is None:
             return ModelAvailability(name, backend, "unsupported", None)
@@ -61,6 +67,8 @@ def inspect_model(name: str, backend: str = "ctranslate2") -> ModelAvailability:
     else:
         path, required = models.ct2_dir(name), CT2_REQUIRED
     missing = [filename for filename in required if not _usable(path / filename)]
+    if backend == "onnx" and not missing and not models.onnx_config_compatible(path):
+        missing = list(required)
     if backend == "ctranslate2" and not any(_usable(path / name) for name in ("vocabulary.txt", "vocabulary.json")):
         missing.append("vocabulary.*")
     state = "installed" if not missing else "incomplete" if path.exists() else "missing"
@@ -83,12 +91,16 @@ def download_selected(name: str, backend: str) -> int:
             if status.state == "installed":
                 return 0
             from huggingface_hub import snapshot_download
-            repo = (ov_model_id(name) if backend == "openvino" else
+            repo = (models.ONNX_REPOS[name][1] if backend == "onnx" else
+                    ov_model_id(name) if backend == "openvino" else
                     "Systran/faster-distil-whisper-small.en" if name == "distil-small.en" else
                     f"Systran/faster-whisper-{name}")
+            kwargs = {}
+            if backend == "onnx":
+                kwargs["revision"] = models.ONNX_REVISION
             snapshot_download(repo, local_dir=str(status.path), cache_dir=str(models.hub_cache()),
                               allow_patterns=list(status.missing), local_files_only=False,
-                              force_download=True, token=False)
+                              force_download=True, token=False, **kwargs)
             return 0 if inspect_model(name, backend).state == "installed" else 1
     except Timeout:
         return 3
