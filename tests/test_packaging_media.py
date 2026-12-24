@@ -52,6 +52,7 @@ def test_macos_spec_removes_foreign_asio_data_and_binaries(monkeypatch):
     hooks = ModuleType("PyInstaller.utils.hooks")
     hooks.collect_data_files = lambda *_args, **_kwargs: []
     hooks.collect_dynamic_libs = lambda *_args, **_kwargs: []
+    hooks.collect_submodules = lambda *_args, **_kwargs: []
     hooks.copy_metadata = lambda *_args, **_kwargs: []
     monkeypatch.setitem(sys.modules, "PyInstaller", ModuleType("PyInstaller"))
     monkeypatch.setitem(sys.modules, "PyInstaller.building", ModuleType("PyInstaller.building"))

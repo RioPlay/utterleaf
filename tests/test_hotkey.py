@@ -180,3 +180,30 @@ def test_wayland_uses_ipc_toggle_without_starting_xorg_listener(monkeypatch):
     watcher.stop()
     assert events == ["start", "stop"]
     assert watcher._listener is None
+
+
+def test_releasing_ctrl_before_win_still_suppresses_win_release() -> None:
+    watcher = _ctrl_win_hold()
+    watcher._listener = _FakeListener()
+    watcher._on_press(keyboard.Key.ctrl)
+    # Real Ctrl-then-Win chord swallows Win KEYDOWN, then lifts Ctrl before Win.
+    watcher._win32_filter(0x0100, _FakeWin())
+    watcher._on_release(keyboard.Key.ctrl)
+    assert watcher._win_for_ptt
+    watcher._win32_filter(0x0101, _FakeWin())
+    assert watcher._listener.swallowed == 2
+    assert not watcher._win_for_ptt
+
+
+def test_win_before_ctrl_does_not_strand_win_key_down() -> None:
+    watcher = _ctrl_win_hold()
+    watcher._listener = _FakeListener()
+    # Win pressed before Ctrl: KEYDOWN was NOT swallowed by Utterleaf.
+    assert watcher._win32_filter(0x0100, _FakeWin()) is True
+    watcher._on_press(keyboard.Key.cmd_l)
+    watcher._on_press(keyboard.Key.ctrl_l)
+    # Releasing Win must NOT swallow KEYUP (would leave Win stuck down in Windows).
+    assert watcher._win32_filter(0x0101, _FakeWin()) is True
+    assert watcher._listener.swallowed == 0
+
+

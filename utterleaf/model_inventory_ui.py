@@ -11,7 +11,11 @@ from utterleaf.ui_layout import ActionRow, wrapped_label
 
 
 def _installation_name(entry: ModelInstallation) -> str:
-    backend = "NPU" if entry.backend == "openvino" else "CPU / NVIDIA"
+    backend = (
+        "NPU" if entry.backend == "openvino"
+        else "ONNX" if entry.backend == "onnx"
+        else "CPU / NVIDIA"
+    )
     return f"{model_display_name(entry.name)} — {backend}"
 
 

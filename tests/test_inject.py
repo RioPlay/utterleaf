@@ -381,3 +381,4 @@ def test_fresh_cancel_predicate_allows_later_independent_delivery(monkeypatch):
     assert inject.paste("old job", cancel=lambda: True) == "cancelled"
     assert inject.paste("new job", cancel=lambda: False) == "pasted"
     assert clipboard == ["old", "new job", "old"]
+

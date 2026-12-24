@@ -1,0 +1,87 @@
+name: desktop rust
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - 'desktop-rs/**'
+      - '.github/workflows/desktop-rust.yml'
+      - 'LICENSE'
+      - 'NOTICE'
+  pull_request:
+    paths:
+      - 'desktop-rs/**'
+      - '.github/workflows/desktop-rust.yml'
+      - 'LICENSE'
+      - 'NOTICE'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-rust:
+    name: windows-rust (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure stable Rust and Clippy
+        run: |
+          rustup component add clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+      - name: Test, lint, and build release binaries
+        working-directory: desktop-rs
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --lib --tests --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+      - name: Stage portable Windows x64 package with hash-verified ONNX Runtime 1.28.0
+        run: |
+          python -m venv .ort-stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          'onnxruntime==1.28.0 --hash=sha256:f2a3b9e30ce880d4ca54999cb313569e36da4f62eefe25f87be18f43e9a3a4d5' | Set-Content -Encoding ascii ort-pin.txt
+          .\.ort-stage\Scripts\python.exe -m pip install --no-deps --require-hashes -r ort-pin.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ortDir = Join-Path (Resolve-Path .\.ort-stage\Lib\site-packages\onnxruntime).Path ''
+          .\desktop-rs\stage-portable.ps1 -RuntimeDir $ortDir -Destination '.\dist-rs\Utterleaf-Windows-x64'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:UTTERLEAF_DATA_DIR = Join-Path (Resolve-Path '.').Path '.smoke-data'
+          $ver = & '.\dist-rs\Utterleaf-Windows-x64\utterleaf-rs-cli.exe' --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "CLI version: $ver"
+          if ($ver -ne 'Utterleaf (Native Rust) v0.5.0') { throw "Unexpected CLI version: $ver" }
+          $polished = & '.\dist-rs\Utterleaf-Windows-x64\utterleaf-rs-cli.exe' --polish 'um how does utter leaf work'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output "CLI polish: $polished"
+          if ($polished -ne 'How does utter leaf work?') { throw "Unexpected polish output: $polished" }
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          & '.\dist-rs\Utterleaf-Windows-x64\utterleaf-rs-cli.exe' --unknown-smoke-flag 2>$null
+          $badExit = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+          if ($badExit -eq 0) { throw 'Expected unknown CLI flag to fail closed.' }
+          $global:LASTEXITCODE = 0
+          Compress-Archive -Path '.\dist-rs\Utterleaf-Windows-x64' -DestinationPath '.\dist-rs\Utterleaf-rs-windows-x64-cpu.zip'
+          $zipHash = (Get-FileHash -LiteralPath '.\dist-rs\Utterleaf-rs-windows-x64-cpu.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  Utterleaf-rs-windows-x64-cpu.zip" | Set-Content -LiteralPath '.\dist-rs\SHA256SUMS-rs.txt' -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Utterleaf-rs-Windows
+          path: |
+            dist-rs/Utterleaf-rs-windows-x64-cpu.zip
+            dist-rs/SHA256SUMS-rs.txt

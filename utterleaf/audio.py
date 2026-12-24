@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import sys
 import threading
@@ -21,6 +22,15 @@ TAIL_SECONDS = 0.16
 CALLBACK_TIMEOUT_SECONDS = 3.0
 
 
+@functools.lru_cache(maxsize=16)
+def _lowpass_kernel(input_rate: float) -> np.ndarray:
+    cutoff = 0.45 * SAMPLE_RATE / input_rate
+    offsets = np.arange(-63, 64, dtype=np.float64)
+    kernel = 2.0 * cutoff * np.sinc(2.0 * cutoff * offsets) * np.hamming(127)
+    kernel /= kernel.sum()
+    return kernel.astype(np.float32)
+
+
 def resample_audio(audio: np.ndarray, input_rate: float) -> np.ndarray:
     """Convert captured mono PCM to Whisper's 16 kHz outside the callback.
 
@@ -36,11 +46,11 @@ def resample_audio(audio: np.ndarray, input_rate: float) -> np.ndarray:
     if count == 0:
         return np.zeros(0, dtype=np.float32)
     if input_rate > SAMPLE_RATE:
-        cutoff = 0.45 * SAMPLE_RATE / input_rate
-        offsets = np.arange(-63, 64)
-        kernel = 2 * cutoff * np.sinc(2 * cutoff * offsets) * np.hamming(127)
-        kernel /= kernel.sum()
-        audio = np.convolve(np.pad(audio, (63, 63), mode="edge"), kernel, mode="valid")
+
+
+
+
+        audio = np.convolve(np.pad(audio, (63, 63), mode="edge"), _lowpass_kernel(float(input_rate)), mode="valid")
     return np.interp(np.arange(count) * input_rate / SAMPLE_RATE,
                      np.arange(audio.size), audio).astype(np.float32)
 
@@ -70,7 +80,21 @@ class Recorder:
         self.input_rate = float(SAMPLE_RATE)
         self._capture_limit = None
         self._captured_samples = 0
+        self._level = 0.0
+        self._level_history: deque[float] = deque([0.0] * 9, maxlen=9)
         self.limit_reached = threading.Event()
+
+    @property
+    def level(self) -> float:
+        """Latest normalized microphone input level in [0.0, 1.0]."""
+        return self._level if self.recording else 0.0
+
+    @property
+    def levels(self) -> tuple[float, ...]:
+        """Rolling 9-sample normalized audio envelope for live waveform display."""
+        if not self.recording:
+            return (0.0,) * 9
+        return tuple(self._level_history)
 
     def set_device(self, name: str) -> None:
         name = (name or "").strip()
@@ -192,6 +216,9 @@ class Recorder:
                 if max_seconds is not None else None
             )
             self.limit_reached.clear()
+            self._level = 0.0
+            self._level_history.clear()
+            self._level_history.extend([0.0] * 9)
             self._recording_started_at = time.monotonic()
             self.recording = True
 
@@ -212,6 +239,10 @@ class Recorder:
             if len(copy) == 0:
                 return
             self._last_callback_at = time.monotonic()
+            rms = float(np.sqrt(np.mean(np.square(copy, dtype=np.float32))))
+            lvl = min(1.0, (rms * 14.0) ** 0.62) if rms > 8e-5 else 0.0
+            self._level = lvl
+            self._level_history.append(lvl)
             self._ring.append(copy)
             self._ring_samples += len(copy)
             limit = int(PREROLL_SECONDS * self.input_rate)
@@ -314,6 +345,37 @@ class Recorder:
                     break
         audio = np.concatenate(chunks[::-1], axis=0).reshape(-1)
         return resample_audio(audio, rate)[-8 * SAMPLE_RATE:], end_sample
+
+    def snapshot_from(self, start_sample_16k: int, max_seconds: float = 8.0) -> tuple[np.ndarray, int]:
+        """Return 16 kHz audio starting at ``start_sample_16k`` (clamped to buffered tail).
+
+        Returns ``(audio_16k, actual_start_sample_16k)`` so incremental streaming
+        keeps constant O(1) decode latency regardless of take length.
+        """
+        start_sample_16k = max(0, int(start_sample_16k))
+        with self._lock:
+            if not self.recording or not self._chunks:
+                return np.zeros(0, dtype=np.float32), start_sample_16k
+            rate = self.input_rate
+            end_sample = int(round(self._captured_samples * SAMPLE_RATE / rate))
+            if end_sample <= start_sample_16k:
+                return np.zeros(0, dtype=np.float32), end_sample
+            max_16k = max(1, int(max_seconds * SAMPLE_RATE))
+            want_16k = min(end_sample - start_sample_16k, max_16k)
+            remaining = max(1, int(round(want_16k * rate / SAMPLE_RATE)))
+            chunks = []
+            for chunk in reversed(self._chunks):
+                part = chunk[-remaining:]
+                chunks.append(part)
+                remaining -= len(part)
+                if remaining <= 0:
+                    break
+        audio = np.concatenate(chunks[::-1], axis=0).reshape(-1)
+        resampled = resample_audio(audio, rate)
+        if len(resampled) > max_16k:
+            resampled = resampled[-max_16k:]
+        actual_start = max(0, end_sample - len(resampled))
+        return resampled, actual_start
 
     def stop(self) -> np.ndarray:
         with self._lock:

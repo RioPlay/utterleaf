@@ -30,6 +30,10 @@ def dictionary_path() -> Path:
     return data_dir() / "dictionary.txt"
 
 
+def snippets_path() -> Path:
+    return data_dir() / "snippets.txt"
+
+
 def log_path() -> Path:
     return data_dir() / "utterleaf.log"
 
@@ -73,6 +77,7 @@ class Config:
     tray: bool = True
     indicator: bool = False  # Tray status is sufficient by default; overlay is opt-in.
     live_preview: bool = False
+    live_typing: bool = False  # Explicit opt-in: stream words directly while speaking (Windows).
     beep: bool = True
     min_seconds: float = 0.35
     # Legacy round-trip field. Continuous desktop recording does not use a timer.
@@ -121,6 +126,7 @@ def _dump_toml(cfg: Config) -> str:
         f"tray = {str(cfg.tray).lower()}",
         f"indicator = {str(cfg.indicator).lower()}",
         f"live_preview = {str(cfg.live_preview).lower()}",
+        f"live_typing = {str(cfg.live_typing).lower()}",
         f"beep = {str(cfg.beep).lower()}",
         f"min_seconds = {cfg.min_seconds}",
         f"max_seconds = {cfg.max_seconds}",
@@ -136,15 +142,17 @@ def load() -> Config:
     raw = _parse_toml(path.read_text(encoding="utf-8"))
     known = {f.name for f in fields(Config)}
     values = {k: v for k, v in raw.items() if k in known}
-    # These opt-ins can trigger network access, an automatic stop or insertion.
+    # These opt-ins can trigger network access, an automatic stop, or live insertion.
     # A malformed or hand-edited file must fail closed instead of treating
     # truthy strings or numbers as consent.
-    for key in ("allow_network", "speech_end_enabled", "speech_end_insert"):
+    for key in ("allow_network", "speech_end_enabled", "speech_end_insert", "live_typing"):
         if key in values and type(values[key]) is not bool:
             values.pop(key)
     pause = values.get("speech_end_pause_seconds", 1.2)
     if (type(pause) not in {int, float} or not 0.5 <= float(pause) <= 3.0):
         values.pop("speech_end_pause_seconds", None)
+    if "mode" in values and values["mode"] not in {"hold", "toggle", "hybrid"}:
+        values.pop("mode", None)
     return Config(**values)
 
 

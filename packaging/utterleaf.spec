@@ -13,11 +13,18 @@ import importlib.util
 from pathlib import Path
 
 from PyInstaller.building.api import EXE, COLLECT, PYZ
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, copy_metadata
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+    copy_metadata,
+)
 
 datas = collect_data_files("faster_whisper")
+datas += collect_data_files("onnx_asr")
 # Optional speech-end stopping admits only its reviewed wrapper/runtime versions.
 datas += copy_metadata("faster-whisper")
+datas += copy_metadata("onnx-asr")
 datas += copy_metadata("onnxruntime")
 datas += collect_data_files("utterleaf", includes=["assets/*.png"])
 project_root = Path(SPECPATH).parent
@@ -53,6 +60,7 @@ else:
 # Pillow's native Tk bridge imports this helper from C, outside modulegraph's
 # Python import analysis. Settings now displays PNG artwork through ImageTk.
 hidden += ["PIL._tkinter_finder", "PIL._imagingtk"]
+hidden += collect_submodules("onnx_asr")
 
 # Optional accelerated edition. DLLs must retain their package layout so the
 # runtime's NVIDIA discovery can find them. The default stays a small CPU build.

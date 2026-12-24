@@ -24,7 +24,8 @@ STATES = {
 MODELS = {
     "tiny": "Tiny", "tiny.en": "Tiny English", "base": "Base", "base.en": "Base English",
     "small": "Small", "small.en": "Small English", "medium": "Medium", "medium.en": "Medium English",
-    "large-v3": "Large v3", "distil-small.en": "Distilled Small English", "custom": "Custom model",
+    "large-v3": "Large v3", "distil-small.en": "Distilled Small English",
+    "parakeet-v2": "Parakeet v2", "parakeet-v3": "Parakeet v3", "custom": "Custom model",
 }
 
 
