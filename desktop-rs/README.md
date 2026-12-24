@@ -101,3 +101,13 @@ with x64 Cargo and llvm-rc on PATH. GNU toolchains also need llvm-cvtres. Pass t
 `onnxruntime` directory. Extract the entire ZIP before launching
 `Utterleaf\utterleaf-rs.exe`. Use the tray menu to select and download a
 speech model if needed.
+
+## Portable engine development
+
+On macOS and Linux, build the offline CLI with
+`cargo build --release --locked --bin utterleaf-rs-cli`. Set
+`UTTERLEAF_ORT_LIBRARY` to the absolute path of a trusted local ONNX Runtime
+library. The CLI supports `--doctor` and `--transcribe-wav`, using the same
+verified local model layout and cleanup as Windows. The native engine
+workflow checks library loading on macOS arm64 and Linux x64. Desktop
+capture, shortcuts and delivery on those platforms are still in development.
