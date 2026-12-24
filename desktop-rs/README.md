@@ -97,7 +97,7 @@ This only regenerates checked-in artwork. The binaries require no Python runtime
 The GitHub Windows preview job builds on the Windows Server 2025 runner,
 verifies the x64 CPU runtime and produces an unsigned ZIP and SHA-256 checksum.
 Locally, run `desktop-rs/build-preview.ps1 -RuntimeDir <verified-wheel-directory>`
-with x64 Cargo, llvm-rc and llvm-cvtres on PATH. Pass the wheel's
+with x64 Cargo and llvm-rc on PATH. GNU toolchains also need llvm-cvtres. Pass the wheel's
 `onnxruntime` directory. Extract the entire ZIP before launching
 `Utterleaf\utterleaf-rs.exe`. Use the tray menu to select and download a
 speech model if needed.
