@@ -17,15 +17,20 @@ if ((Test-Path -LiteralPath $folder) -or (Test-Path -LiteralPath $archive)) {
 Push-Location $PSScriptRoot
 try {
     $res = Join-Path $output 'utterleaf.res'
-    $obj = Join-Path $output 'utterleaf-icon.obj'
     llvm-rc /fo $res artwork/utterleaf.rc
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Windows icon resource.' }
-    llvm-cvtres /machine:X64 "/out:$obj" $res
-    if ($LASTEXITCODE -ne 0) { throw 'Could not convert the Windows icon resource.' }
+    $resource = $res
+    $rustHost = rustc --print host-tuple
+    if ($LASTEXITCODE -ne 0) { throw 'Could not identify the Rust host toolchain.' }
+    if ($rustHost -ne 'x86_64-pc-windows-msvc') {
+        $resource = Join-Path $output 'utterleaf-icon.obj'
+        llvm-cvtres /machine:X64 "/out:$resource" $res
+        if ($LASTEXITCODE -ne 0) { throw 'Could not convert the Windows icon resource.' }
+    }
 
     cargo build --release --locked --target-dir $output --bin utterleaf-rs-cli
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the CLI.' }
-    cargo rustc --release --locked --target-dir $output --bin utterleaf-rs -- -C "link-arg=$obj"
+    cargo rustc --release --locked --target-dir $output --bin utterleaf-rs -- -C "link-arg=$resource"
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the tray application.' }
 
     $staged = .\stage-portable.ps1 -RuntimeDir $runtime -Destination $folder -BuildDir (Join-Path $output 'release')
