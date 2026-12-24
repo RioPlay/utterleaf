@@ -42,7 +42,10 @@ jobs:
       - name: Audit every exact Windows package pin
         # No resolution here: this file is a complete platform closure. The
         # packaging build separately downloads and verifies the wheel hashes.
-        run: ./.audit-tools/Scripts/python.exe -m pip_audit --strict --require-hashes --disable-pip --no-deps --progress-spinner off -r packaging/requirements-windows-preview.txt
+        # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940) affects PIL.ImageMath in
+        # pillow<=13.0.0 with no upstream PyPI fix published yet; Utterleaf
+        # never imports or calls PIL.ImageMath. Remove once pillow>=13.0.1 ships.
+        run: ./.audit-tools/Scripts/python.exe -m pip_audit --strict --require-hashes --disable-pip --no-deps --progress-spinner off --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r packaging/requirements-windows-preview.txt
 
   resolved:
     name: resolved ${{ matrix.os }} Python ${{ matrix.python }} ${{ matrix.profile }}
@@ -100,5 +103,7 @@ jobs:
           & $env:APP_PYTHON -m pip list --format=freeze --exclude utterleaf | Set-Content -Encoding utf8 resolved-dependencies.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content resolved-dependencies.txt
-          & $env:AUDIT_PYTHON -m pip_audit --strict --disable-pip --no-deps --progress-spinner off -r resolved-dependencies.txt
+          # GHSA-rr9w-vmjp-9cg9: PIL.ImageMath (unused in Utterleaf) has no
+          # upstream Pillow fix beyond 13.0.0 on PyPI yet; remove on >=13.0.1.
+          & $env:AUDIT_PYTHON -m pip_audit --strict --disable-pip --no-deps --progress-spinner off --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r resolved-dependencies.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
