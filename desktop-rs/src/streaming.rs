@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::audio::SAMPLE_RATE;
+use crate::wav::SAMPLE_RATE;
 use crate::config::normalize_trigger;
 use crate::ort::TimedWord;
 use crate::polish::{apply_spoken_punctuation, tidy_spacing};

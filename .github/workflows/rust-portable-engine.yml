@@ -1,0 +1,64 @@
+name: Rust portable engine
+
+on:
+  push:
+    branches: [feat/rust-cross-platform]
+    paths:
+      - 'desktop-rs/**'
+      - '.github/workflows/rust-portable-engine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            wheel: https://files.pythonhosted.org/packages/4e/eb/952314c451d9463e5c9aed9978eec76cf32930d407d9ab8700dd0f4ea1ea/onnxruntime-1.28.0-cp314-cp314-macosx_14_0_arm64.whl
+            sha256: 8adff67a3f28257b37cfe945a7e952e4122666aa8c91a0380862e9fd4c2ed19f
+            library: libonnxruntime.1.28.0.dylib
+          - os: ubuntu-24.04
+            wheel: https://files.pythonhosted.org/packages/03/88/9432428273356ad3c8aa01f52c1b3e7f53c4c0192748f41ad983872b436b/onnxruntime-1.28.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+            sha256: 6afdc83f1317c136e92fc29f5ee9f058de59d87c0b22cee3fdbfbaa0ccc2098a
+            library: libonnxruntime.so.1.28.0
+          - os: windows-2025
+    defaults:
+      run:
+        working-directory: desktop-rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build the CLI
+        run: |
+          cargo test --locked --lib
+          cargo build --release --locked --bin utterleaf-rs-cli
+      - name: Verify native ONNX Runtime loading
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          WHEEL_URL: ${{ matrix.wheel }}
+          WHEEL_SHA256: ${{ matrix.sha256 }}
+          LIBRARY_NAME: ${{ matrix.library }}
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          export UTTERLEAF_DATA_DIR="$scratch/data"
+          cli=target/release/utterleaf-rs-cli
+          "$cli" --version
+          if "$cli" --doctor; then
+            echo "Runtime probe unexpectedly passed without a library" >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --max-time 60 "$WHEEL_URL" --output "$scratch/runtime.zip"
+          printf '%s  %s\n' "$WHEEL_SHA256" "$scratch/runtime.zip" | shasum -a 256 --check
+          unzip -q "$scratch/runtime.zip" 'onnxruntime/capi/*' -d "$scratch"
+          export UTTERLEAF_ORT_LIBRARY="$scratch/onnxruntime/capi/$LIBRARY_NAME"
+          "$cli" --doctor | grep -Fx 'ONNX Runtime 1.28.0'

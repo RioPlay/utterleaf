@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use crate::win32;
 
 pub const MAX_TEXT_FILE_BYTES: usize = 256 * 1024;
@@ -62,10 +63,23 @@ pub fn data_dir() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
+    #[cfg(windows)]
     if let Ok(appdata) = std::env::var("APPDATA")
         && !appdata.trim().is_empty()
     {
         return PathBuf::from(appdata).join("Utterleaf");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return path.join("utterleaf");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return home.join(".local/share/utterleaf");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return home.join("Library/Application Support/Utterleaf");
     }
     PathBuf::from(".").join(".utterleaf")
 }
@@ -94,6 +108,7 @@ pub fn onnx_model_dir(model: &str) -> PathBuf {
     models_dir().join(clean)
 }
 
+#[cfg(windows)]
 /// Atomically replace `path` using Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
 /// Unlike remove-then-rename, a failed publish leaves the previous file intact on disk.
 pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
@@ -120,6 +135,32 @@ pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+/// Flush and replace a preference file using a same-directory temporary file.
+#[cfg(unix)]
+pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = file.write_all(content.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn read_bounded(path: &Path) -> String {
@@ -485,9 +526,12 @@ pub fn parse_snippets(text: &str) -> HashMap<String, String> {
 // Windows Start-at-Login registry helper (HKCU\...\Run)
 // ============================================================================
 
+#[cfg(windows)]
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
 const RUN_VALUE: &str = "Utterleaf";
 
+#[cfg(windows)]
 pub fn startup_enabled() -> bool {
     unsafe {
         let mut hkey = std::ptr::null_mut();
@@ -511,6 +555,7 @@ pub fn startup_enabled() -> bool {
     }
 }
 
+#[cfg(windows)]
 pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
     unsafe {
         let mut hkey = std::ptr::null_mut();

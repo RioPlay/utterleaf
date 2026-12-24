@@ -1,6 +1,6 @@
 //! Zero-crate dynamic ONNX Runtime C-API bridge + Parakeet TDT v2/v3 speech engine.
 //!
-//! Loads `onnxruntime.dll` at runtime via `LoadLibraryW` + `OrtGetApiBase()->GetApi(17)`
+//! Loads the native ONNX Runtime library with `OrtGetApiBase()->GetApi(17)`
 //! using the immutable v1.0–v1.17 `OrtApi` vtable slots (0..=100), then runs the exact
 //! three-stage NeMo Conformer TDT pipeline:
 //!   1. `nemo128.onnx`                  (waveforms -> 128-bin mel features)
@@ -10,8 +10,9 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 
-use crate::audio::SAMPLE_RATE;
+use crate::wav::SAMPLE_RATE;
 use crate::config;
+#[cfg(windows)]
 use crate::win32;
 
 const ORT_API_VERSION: u32 = 17;
@@ -131,6 +132,7 @@ fn config_compatible(dir: &Path) -> bool {
 }
 
 /// Locate `onnxruntime.dll` locally (exe folder, appdata runtime, env override, or dev venv).
+#[cfg(windows)]
 pub fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
     if !configured_path.trim().is_empty() {
         let p = PathBuf::from(configured_path.trim());
@@ -178,8 +180,110 @@ pub fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
+fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const LIBRARY: &str = "libonnxruntime.dylib";
+    #[cfg(not(target_os = "macos"))]
+    const LIBRARY: &str = "libonnxruntime.so";
+
+    let explicit = [
+        std::env::var_os("UTTERLEAF_ORT_LIBRARY").map(PathBuf::from),
+        (!configured_path.is_empty()).then(|| PathBuf::from(configured_path)),
+        std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(LIBRARY))),
+    ];
+    explicit.into_iter().flatten().find(|path| path.is_file())
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+    fn dlerror() -> *const c_char;
+}
+
+#[cfg(windows)]
+type OrtPathChar = u16;
+#[cfg(unix)]
+type OrtPathChar = c_char;
+
+/// Owns the native library for the entire lifetime of its ORT function table.
+struct RuntimeLibrary(*mut c_void);
+
+impl RuntimeLibrary {
+    fn open(path: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            let wide = win32::to_wide(&path.to_string_lossy());
+            // The wide path is NUL-terminated and lives through the call.
+            let handle = unsafe { win32::LoadLibraryW(wide.as_ptr()) };
+            if handle.is_null() {
+                // Capture the thread's error from the failed load.
+                return Err(format!("Could not load ONNX Runtime (Win32 error {}).", unsafe {
+                    win32::GetLastError()
+                }));
+            }
+            Ok(Self(handle))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let absolute = path.canonicalize().map_err(|error| format!("ONNX Runtime path: {error}"))?;
+            let path = CString::new(absolute.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+            const RTLD_NOW: i32 = 2;
+            // An explicitly resolved absolute path prevents a library-name search.
+            let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+            if handle.is_null() {
+                // dlerror's string is copied before any other dynamic-loader call.
+                let error = unsafe {
+                    let message = dlerror();
+                    if message.is_null() {
+                        "unknown loader error".into()
+                    } else {
+                        CStr::from_ptr(message).to_string_lossy().into_owned()
+                    }
+                };
+                return Err(format!("Could not load ONNX Runtime: {error}"));
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    fn api_base(&self) -> *const c_void {
+        // The handle is live, and the symbol name has static NUL-terminated storage.
+        unsafe {
+            #[cfg(windows)]
+            return win32::GetProcAddress(self.0, c"OrtGetApiBase".as_ptr().cast()).cast();
+            #[cfg(unix)]
+            return dlsym(self.0, c"OrtGetApiBase".as_ptr());
+        }
+    }
+}
+
+impl Drop for RuntimeLibrary {
+    fn drop(&mut self) {
+        // Successful open transfers ownership into this unique handle.
+        unsafe {
+            #[cfg(windows)]
+            win32::FreeLibrary(self.0);
+            #[cfg(unix)]
+            dlclose(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn runtime_version() -> Result<String, String> {
+    let path = find_onnxruntime_dll(&config::load_config().ort_path)
+        .ok_or("ONNX Runtime library missing. Set UTTERLEAF_ORT_LIBRARY to the local runtime library.")?;
+    Ok(OrtApiTable::load(&path)?.version)
+}
+
 struct OrtApiTable {
-    _dll: win32::HMODULE,
+    _library: RuntimeLibrary,
     vtable: *const *const c_void,
     version: String,
 }
@@ -189,40 +293,28 @@ unsafe impl Sync for OrtApiTable {}
 
 impl OrtApiTable {
     fn load(dll_path: &Path) -> Result<Self, String> {
+        let library = RuntimeLibrary::open(dll_path)?;
+        let sym = library.api_base();
+        if sym.is_null() {
+            return Err("ONNX Runtime is missing OrtGetApiBase.".into());
+        }
+        // The symbol is the documented ORT entry point, and the library stays loaded.
         unsafe {
-            let wide = win32::to_wide(&dll_path.to_string_lossy());
-            let dll = win32::LoadLibraryW(wide.as_ptr());
-            if dll.is_null() {
-                return Err(format!(
-                    "Could not load onnxruntime.dll (Win32 error {}).",
-                    win32::GetLastError()
-                ));
-            }
-            let sym = win32::GetProcAddress(dll, b"OrtGetApiBase\0".as_ptr());
-            if sym.is_null() {
-                win32::FreeLibrary(dll);
-                return Err("onnxruntime.dll is missing OrtGetApiBase.".to_string());
-            }
             let get_base: unsafe extern "system" fn() -> *const OrtApiBase = std::mem::transmute(sym);
-            let base = get_base();
-            if base.is_null() {
-                win32::FreeLibrary(dll);
-                return Err("OrtGetApiBase returned null.".to_string());
-            }
-            let ver_ptr = ((*base).get_version_string)();
+            let base = get_base().as_ref().ok_or("OrtGetApiBase returned null.")?;
+            let ver_ptr = (base.get_version_string)();
             let version = if ver_ptr.is_null() {
                 "unknown".to_string()
             } else {
                 CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
             };
-            let vtable = ((*base).get_api)(ORT_API_VERSION);
+            let vtable = (base.get_api)(ORT_API_VERSION);
             if vtable.is_null() {
-                win32::FreeLibrary(dll);
                 return Err(format!(
-                    "onnxruntime.dll {version} does not support C API v{ORT_API_VERSION}."
+                    "ONNX Runtime {version} does not support C API v{ORT_API_VERSION}."
                 ));
             }
-            Ok(Self { _dll: dll, vtable, version })
+            Ok(Self { _library: library, vtable, version })
         }
     }
 
@@ -288,11 +380,17 @@ impl OrtApiTable {
 
     unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
         unsafe {
-            let f: unsafe extern "system" fn(OrtEnvPtr, *const u16, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
+            let f: unsafe extern "system" fn(OrtEnvPtr, *const OrtPathChar, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
                 std::mem::transmute(self.slot(SLOT_CREATE_SESSION));
-            let wide = win32::to_wide(&path.to_string_lossy());
+            #[cfg(windows)]
+            let native_path = win32::to_wide(&path.to_string_lossy());
+            #[cfg(unix)]
+            let native_path = {
+                use std::os::unix::ffi::OsStrExt;
+                CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?
+            };
             let mut sess = std::ptr::null_mut();
-            self.check(f(env, wide.as_ptr(), opts, &mut sess))?;
+            self.check(f(env, native_path.as_ptr(), opts, &mut sess))?;
             Ok(sess)
         }
     }
@@ -484,16 +582,6 @@ impl OrtApiTable {
     }
 }
 
-impl Drop for OrtApiTable {
-    fn drop(&mut self) {
-        unsafe {
-            if !self._dll.is_null() {
-                win32::FreeLibrary(self._dll);
-            }
-        }
-    }
-}
-
 pub struct ParakeetEngine {
     api: OrtApiTable,
     env: OrtEnvPtr,
@@ -529,7 +617,7 @@ impl ParakeetEngine {
             ));
         }
         let dll_path = find_onnxruntime_dll(ort_dll_override).ok_or_else(|| {
-            "onnxruntime.dll not found. Place onnxruntime.dll next to utterleaf-rs.exe or set ort_path in Settings.".to_string()
+            "ONNX Runtime library missing. Configure a local runtime path or place the runtime beside the executable.".to_string()
         })?;
 
         let api = OrtApiTable::load(&dll_path)?;
