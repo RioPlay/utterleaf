@@ -69,8 +69,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "CLI polish: $polished"
           if ($polished -ne 'How does utter leaf work?') { throw "Unexpected polish output: $polished" }
+          $prevNativePref = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
           & '.\dist-rs\Utterleaf-Windows-x64\utterleaf-rs-cli.exe' --unknown-smoke-flag 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'Expected unknown CLI flag to fail closed.' }
+          $badExit = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $prevNativePref
+          if ($badExit -eq 0) { throw 'Expected unknown CLI flag to fail closed.' }
+          $global:LASTEXITCODE = 0
           Compress-Archive -Path '.\dist-rs\Utterleaf-Windows-x64' -DestinationPath '.\dist-rs\Utterleaf-rs-windows-x64-cpu.zip'
           $zipHash = (Get-FileHash -LiteralPath '.\dist-rs\Utterleaf-rs-windows-x64-cpu.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
           "$zipHash  Utterleaf-rs-windows-x64-cpu.zip" | Set-Content -LiteralPath '.\dist-rs\SHA256SUMS-rs.txt' -Encoding ascii
