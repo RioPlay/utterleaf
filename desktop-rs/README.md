@@ -164,22 +164,37 @@ Open the menu for the error. Keep model files outside the signed bundle.
 3. Wait for **Listening**, speak a short sentence and release on the last
    word. Check **Processing**, the last word, and a single insertion. Only
    the default microphone is used. A 160 ms tail, pending audio and half a
-   second of silence go into the final local decode. Wait for completion
-   before the next hold. Overlapping holds are ignored. Cancel recording
-   discards the take. The capture limit is ten minutes.
+   second of silence go into the final local decode. Re-pressing during
+   the tail continues the same take, up to ten minutes total. A changed
+   field on re-press makes the combined result copy-only. Wait for
+   **Processing** to finish before another hold. **Cancel recording**
+   discards audio. Sleep or user switching instead finishes the recording
+   and keeps any recognized words for manual copy.
 4. Repeat and switch apps before release. Neither editor should receive the
    second take. Choose **Copy last dictation** within two minutes and verify
    the words, then **Quit Utterleaf**. Only explicit Copy writes to the
    clipboard. It replaces its contents and the copy may outlive the timer.
 
-Insertion targets the original, still-focused Accessibility text field or
-text area via `AXSelectedText`. Keep the caret in place. A selection may be
-replaced. Secure fields, unsupported editors, permission loss or a changed
-target leave text for manual copy. Review the editor before pasting after
-an error. Interrupted takes can yield partial text. There is one in-memory
-slot, replaced by the next nonempty result. A failed decode leaves the prior
-slot intact. No transcript log, live typing, edits to earlier takes, settings
-window, overlay or in-app download is included.
+The app identifies the focused field before opening the microphone. It writes
+once via `AXSelectedText` only if the same field and application are still
+focused. Keep the caret in place. A selection may be replaced. The app checks
+the resulting caret and reads back only the inserted range. If verification
+is unavailable, **Copy last** may appear even after a successful write.
+Check the editor before pasting. Secure fields, unsupported editors, lost
+permissions and focus changes also use manual recovery.
+
+**Retry recording** reprocesses the oldest failed take locally for manual
+copy. Up to two failed recordings remain available in memory for two minutes
+from capture end. Retry does not reset the timer. If both slots fill, retry
+or wait for expiry before recording again. The last nonempty transcript
+has a separate two-minute copy slot. No audio or transcript is saved to disk.
+
+The app stops waiting after 60 seconds for a load or transcription. A stalled
+decode triggers a fresh worker. If both workers stall, reopen the app. A
+native call already in progress may hold its input until it returns or the
+process exits. Quit clears recovery and waits up to five seconds for workers
+to exit before forcing termination. No live typing, edits to earlier takes,
+settings window, overlay or in-app download is included.
 
 **Verification boundary.** Windows checks covered controller behavior with
 fake input and editors. Apple Silicon Rust code was cross-checked and compiled

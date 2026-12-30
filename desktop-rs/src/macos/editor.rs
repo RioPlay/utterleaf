@@ -3,6 +3,51 @@
 use super::{Id, class, objc_msgSend, sel, string};
 use std::ptr;
 
+// AXValue.h kAXValueTypeCFRange, CFBase.h CFRange. AX text offsets count
+// UTF-16 code units. Never request an editor's entire value for verification.
+const RANGE: u32 = 4;
+
+#[repr(C)]
+#[derive(Default, PartialEq)]
+struct Range {
+    location: isize,
+    length: isize,
+}
+
+impl Range {
+    // Read only the written UTF-16 span, and only when the editor reports
+    // a collapsed selection immediately after it.
+    fn inserted_span(self, text: &str, after: Self) -> Option<Self> {
+        let length = isize::try_from(text.encode_utf16().count()).ok()?;
+        if length == 0 || after.length != 0 || self.location.checked_add(length)? != after.location
+        {
+            return None;
+        }
+        Some(Self {
+            location: self.location,
+            length,
+        })
+    }
+}
+
+#[test]
+fn readback_requires_the_expected_utf16_caret() {
+    let before = || Range {
+        location: 7,
+        length: 4,
+    };
+    let after = |location, length| Range { location, length };
+    let span = before().inserted_span("a🚀", after(10, 0)).unwrap();
+    assert_eq!((span.location, span.length), (7, 3));
+    assert!(before().inserted_span("a🚀", after(9, 0)).is_none());
+    assert!(before().inserted_span("a🚀", after(10, 1)).is_none());
+    assert!(
+        after(isize::MAX, 0)
+            .inserted_span("x", after(0, 0))
+            .is_none()
+    );
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
@@ -12,6 +57,15 @@ unsafe extern "C" {
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(element: Id, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(element: Id, name: Id, value: *mut Id) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: Id, kind: u32, out: Id) -> u8;
+    fn AXValueCreate(kind: u32, value: *const Range) -> Id;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: Id,
+        name: Id,
+        parameter: Id,
+        value: *mut Id,
+    ) -> i32;
     fn AXUIElementSetAttributeValue(element: Id, name: Id, value: Id) -> i32;
     fn AXUIElementSetMessagingTimeout(element: Id, seconds: f32) -> i32;
 }
@@ -51,6 +105,53 @@ impl Drop for Owned {
 }
 
 impl Owned {
+    fn selection(&self) -> Option<Range> {
+        let value = self.attribute("AXSelectedTextRange").ok()?;
+        let mut range = Range::default();
+        // Only AXValue objects of the requested type may populate CFRange.
+        unsafe {
+            if CFGetTypeID(value.0) != AXValueGetTypeID()
+                || AXValueGetValue(value.0, RANGE, ptr::from_mut(&mut range).cast()) == 0
+                || range.location < 0
+                || range.length < 0
+            {
+                return None;
+            }
+        }
+        Some(range)
+    }
+
+    fn confirms(&self, before: Range, text: &str, expected: Id) -> bool {
+        let Some(span) = self
+            .selection()
+            .and_then(|after| before.inserted_span(text, after))
+        else {
+            return false;
+        };
+        // AXValueCreate copies the two CFIndex fields. Both Create and Copy
+        // transfer a reference. Compare only the span just written.
+        unsafe {
+            let range = AXValueCreate(RANGE, &span);
+            if range.is_null() {
+                return false;
+            }
+            let range = Owned(range);
+            let mut actual = ptr::null_mut();
+            if AXUIElementCopyParameterizedAttributeValue(
+                self.0,
+                string("AXStringForRange").0,
+                range.0,
+                &mut actual,
+            ) != 0
+                || actual.is_null()
+            {
+                return false;
+            }
+            let actual = Owned(actual);
+            CFGetTypeID(actual.0) == CFGetTypeID(expected) && CFEqual(actual.0, expected) != 0
+        }
+    }
+
     fn attribute(&self, name: &str) -> Result<Self, i32> {
         let mut value = ptr::null_mut();
         // The system returns a retained CF object on success.
@@ -136,6 +237,8 @@ impl Target {
     }
 
     pub fn insert(&self, text: &str) -> bool {
+        let before = self.field.selection();
+        let value = string(text);
         if msg!(self.app, c"isTerminated"; bool)
             || !msg!(self.app, c"isEqual:", Id => frontmost(); bool)
         {
@@ -143,9 +246,9 @@ impl Target {
         }
         // Both strings and the original field remain alive across this single
         // write. Never retry an ambiguous AX error or redirect to a new field.
-        unsafe {
-            AXUIElementSetAttributeValue(self.field.0, string("AXSelectedText").0, string(text).0)
-                == 0
-        }
+        let result = unsafe {
+            AXUIElementSetAttributeValue(self.field.0, string("AXSelectedText").0, value.0)
+        };
+        result == 0 && before.is_some_and(|range| self.field.confirms(range, text, value.0))
     }
 }

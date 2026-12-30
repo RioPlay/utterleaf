@@ -45,6 +45,12 @@ The acceptance check is one complete sentence in TextEdit with the last word
 intact. Switching apps must leave both editors untouched and the take
 available for Copy. Also check permission denial, missing files, cancellation,
 expiry and Quit using the [Mac instructions](../../../desktop-rs/README.md#apple-silicon-menu-bar-app-developer-build).
+Check that rapid re-press continues the take, sleep and session switching
+leave partial words for manual copy, and an editor without range readback
+offers recovery even when its write reports success. Inject a stalled decode
+and an error in the controller tests to check the 60-second timeout, bounded
+shutdown and two-minute audio retry window.
+
 Stop at an ad-hoc signed developer artifact and keep native results pending
 until the checks run on Apple Silicon.
 

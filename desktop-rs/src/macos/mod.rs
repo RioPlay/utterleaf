@@ -4,7 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_void},
     ptr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Id = *mut c_void;
@@ -36,6 +36,7 @@ unsafe extern "C" {
     static AVMediaTypeAudio: Id;
 }
 unsafe extern "C" {
+    fn _exit(status: i32) -> !;
     static _NSConcreteGlobalBlock: [Id; 32];
     fn CFStringCreateWithBytes(
         allocator: Id,
@@ -121,7 +122,7 @@ impl Backend for Mac {
     type Input = audio::Input;
     type Target = editor::Target;
 
-    fn begin(&self) -> Result<(Self::Input, Option<Self::Target>), &'static str> {
+    fn begin(&self) -> Result<Self::Input, &'static str> {
         let device = class(c"AVCaptureDevice");
         // AVFoundation exports this NSString for the life of the process.
         let media = unsafe { AVMediaTypeAudio };
@@ -137,9 +138,7 @@ impl Backend for Mac {
             }
             _ => return Err("Allow Utterleaf in Privacy & Security → Microphone"),
         }
-        let app = editor::frontmost();
-        let input = audio::Input::start()?;
-        Ok((input, editor::Target::focused(app)))
+        audio::Input::start()
     }
 
     fn focused(&self) -> Option<Self::Target> {
@@ -157,14 +156,16 @@ struct Menu {
     detail: Id,
     copy: Id,
     cancel: Id,
+    retry: Id,
     access: Id,
     shortcut: Option<shortcut::Registration>,
-    shown: Option<(Status, bool, bool)>,
+    shown: Option<(Status, bool, bool, bool)>,
     checked: Instant,
 }
 
 thread_local! {
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
+    static INTERRUPTED: Cell<bool> = const { Cell::new(false) };
     static RELEASED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -174,6 +175,9 @@ fn with_menu(action: impl FnOnce(&mut Menu)) {
             && let Some(menu) = slot.as_mut()
         {
             action(menu);
+            if INTERRUPTED.replace(false) {
+                menu.session.interrupt(Instant::now());
+            }
             if RELEASED.replace(false) {
                 menu.session.shortcut(false, Instant::now());
             }
@@ -202,6 +206,16 @@ extern "C" fn tick(_: Id, _: Id, _: Id) {
         }
         menu.session.tick(now);
     });
+}
+
+extern "C" fn interrupt(_: Id, _: Id, _: Id) {
+    // A nested AppKit callback must not lose a sleep or user-switch signal.
+    INTERRUPTED.set(true);
+    with_menu(|_| {});
+}
+
+extern "C" fn retry(_: Id, _: Id, _: Id) {
+    with_menu(|menu| menu.session.retry(Instant::now()));
 }
 
 extern "C" fn cancel(_: Id, _: Id, _: Id) {
@@ -256,17 +270,18 @@ impl Menu {
     fn refresh(&mut self) {
         let status = self.session.status();
         let copy = self.session.last(Instant::now()).is_some();
+        let retry = self.session.can_retry(Instant::now());
         let trusted = match self.shown {
-            Some((_, _, trusted)) if self.checked.elapsed().as_secs() < 2 => trusted,
+            Some((_, _, trusted, _)) if self.checked.elapsed().as_secs() < 2 => trusted,
             _ => {
                 self.checked = Instant::now();
                 editor::trusted()
             }
         };
-        if self.shown == Some((status, copy, trusted)) {
+        if self.shown == Some((status, copy, trusted, retry)) {
             return;
         }
-        self.shown = Some((status, copy, trusted));
+        self.shown = Some((status, copy, trusted, retry));
         let (label, detail) = if self.shortcut.is_none() {
             (
                 "Utterleaf !",
@@ -277,7 +292,10 @@ impl Menu {
                 Status::Loading => ("Loading…", "Checking local speech model"),
                 Status::Listening => ("● Listening", "Release to transcribe"),
                 Status::Processing => ("Processing…", "Transcribing locally"),
-                Status::Recover => ("Copy last", "Check the editor. Use Copy last dictation"),
+                Status::Recover => (
+                    "Copy last",
+                    "Text kept in Copy last dictation. Check the editor",
+                ),
                 Status::Partial => (
                     "Copy last",
                     "Recording interrupted. Copy and review partial text",
@@ -291,6 +309,7 @@ impl Menu {
         };
         title(self.button, label);
         title(self.detail, detail);
+        msg!(self.retry, c"setEnabled:", bool => retry; ());
         msg!(self.copy, c"setEnabled:", bool => copy; ());
         msg!(self.access, c"setEnabled:", bool => !trusted; ());
         msg!(self.cancel, c"setEnabled:", bool => status == Status::Listening; ());
@@ -306,6 +325,8 @@ fn actions() -> Id {
         for (name, method) in [
             (c"tick:", tick as Action),
             (c"cancelTake:", cancel),
+            (c"interrupt:", interrupt),
+            (c"retry:", retry),
             (c"copyLast:", copy),
             (c"allowAccess:", access),
             (c"quit:", quit),
@@ -337,7 +358,7 @@ pub fn run() {
     };
     for signal in signals {
         msg!(center, c"addObserver:selector:name:object:", Id => owner,
-            Id => sel(c"cancelTake:"), Id => signal, Id => NIL; ());
+            Id => sel(c"interrupt:"), Id => signal, Id => NIL; ());
     }
     let bar = msg!(class(c"NSStatusBar"), c"systemStatusBar"; Id);
     let status = msg!(bar, c"statusItemWithLength:", f64 => -1.; Id);
@@ -347,6 +368,7 @@ pub fn run() {
     let detail = item(menu, owner, "Loading…", NIL);
     item(menu, owner, "Hold Control-Shift-Space to dictate", NIL);
     let copy = item(menu, owner, "Copy last dictation", sel(c"copyLast:"));
+    let retry = item(menu, owner, "Retry recording", sel(c"retry:"));
     let cancel = item(menu, owner, "Cancel recording", sel(c"cancelTake:"));
     let access = item(
         menu,
@@ -364,6 +386,7 @@ pub fn run() {
         detail,
         copy,
         cancel,
+        retry,
         access,
         shortcut: shortcut::Registration::install(),
         shown: None,
@@ -379,7 +402,14 @@ pub fn run() {
     msg!(main, c"addTimer:forMode:", Id => timer, Id => modes; ());
     msg!(app, c"run"; ());
     msg!(timer, c"invalidate"; ());
-    MENU.set(None);
+    if let Some(menu) = MENU.take() {
+        drop(menu.shortcut);
+        if !menu.session.shutdown(Duration::from_secs(5)) {
+            // A hung native call cannot be killed safely in-process. Skip
+            // process destructors rather than unload ORT under that thread.
+            unsafe { _exit(1) }
+        }
+    }
     msg!(bar, c"removeStatusItem:", Id => status; ());
     msg!(status, c"release"; ());
     msg!(center, c"removeObserver:", Id => owner; ());
