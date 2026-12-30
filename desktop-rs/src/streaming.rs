@@ -37,9 +37,15 @@ impl StreamCommitter {
         self.committed_all.join(" ")
     }
 
-    /// Feed a new snapshot decode (`words` with timestamps relative to `snapshot_start_sample`).
+    /// Feed a decode of the audio from `snapshot_start_sample` up to
+    /// `snapshot_end_sample` (`words` with timestamps relative to the start).
     /// Returns newly confirmed raw words ready for live preview or live typing.
-    pub fn update(&mut self, snapshot_start_sample: usize, words: &[TimedWord]) -> Vec<String> {
+    pub fn update(
+        &mut self,
+        snapshot_start_sample: usize,
+        snapshot_end_sample: usize,
+        words: &[TimedWord],
+    ) -> Vec<String> {
         // After an overrun the recorder supplies its newest window. A repeated
         // word after a long pause must not match stale context from before it.
         if snapshot_start_sample > self.decode_start_sample {
@@ -67,9 +73,12 @@ impl StreamCommitter {
         }
 
         // LocalAgreement-2: confirm longest common normalized prefix between previous and current decode,
-        // holding back only the trailing word of `remaining` until a following word or stop confirms it.
+        // holding back the trailing word of `remaining` until a following word, a pause or stop confirms it.
         let mut agree = 0usize;
-        let limit = self.prev_words.len().min(remaining.len().saturating_sub(1));
+        let end_sec = snapshot_end_sample as f32 / SAMPLE_RATE as f32;
+        let settled = remaining.last().is_some_and(|w| w.end + 1.5 <= end_sec);
+        let held = if settled { 0 } else { 1 };
+        let limit = self.prev_words.len().min(remaining.len().saturating_sub(held));
         while agree < limit {
             if norm_word(&self.prev_words[agree].word) == norm_word(&remaining[agree].word) {
                 agree += 1;
@@ -287,7 +296,7 @@ mod tests {
         for n in 1..=120 {
             let anchor = c.decode_start_sample;
             assert!(n * SAMPLE_RATE / 2 - anchor <= 10 * SAMPLE_RATE);
-            typed.extend(c.update(anchor, &snapshot(anchor, n)));
+            typed.extend(c.update(anchor, n * SAMPLE_RATE / 2, &snapshot(anchor, n)));
             assert_eq!(typed, words[..n - 1]);
         }
         let anchor = c.decode_start_sample;
@@ -297,12 +306,13 @@ mod tests {
     #[test]
     fn overrun_drops_stale_agreement_and_resumes_on_new_audio() {
         let mut c = StreamCommitter::new();
-        c.update(0, &[tw("again", 0.0, 0.3)]);
+        c.update(0, SAMPLE_RATE, &[tw("again", 0.0, 0.3)]);
         let anchor = 12 * SAMPLE_RATE;
         let fresh = [tw("again", 9.0, 9.3), tw("today", 9.4, 9.8)];
-        assert!(c.update(anchor, &fresh).is_empty());
+        let end = anchor + 10 * SAMPLE_RATE;
+        assert!(c.update(anchor, end, &fresh).is_empty());
         assert_eq!(c.decode_start_sample, anchor);
-        assert_eq!(c.update(anchor, &fresh), ["again"]);
+        assert_eq!(c.update(anchor, end, &fresh), ["again"]);
     }
 
     #[test]
@@ -311,12 +321,14 @@ mod tests {
         assert!(
             c.update(
                 0,
+                SAMPLE_RATE,
                 &[tw("Hello", 0.0, 0.3), tw("world.", 0.3, 0.7), tw("Next", 0.8, 1.0)]
             )
             .is_empty()
         );
         let confirmed = c.update(
             0,
+            2 * SAMPLE_RATE,
             &[
                 tw("Hello", 0.0, 0.3),
                 tw("world.", 0.3, 0.7),
@@ -331,6 +343,16 @@ mod tests {
             &[tw("Next", 0.1, 0.3), tw("sentence", 0.3, 0.7), tw("here.", 0.7, 1.0)],
         );
         assert_eq!(final_raw, "Hello world. Next sentence here.");
+    }
+
+    #[test]
+    fn pause_confirms_the_last_word() {
+        let mut c = StreamCommitter::new();
+        let words = [tw("third", 0.2, 0.6), tw("one.", 0.7, 1.0)];
+        c.update(0, SAMPLE_RATE, &words);
+        assert_eq!(c.update(0, 2 * SAMPLE_RATE, &words), ["third"]);
+        assert_eq!(c.update(0, 3 * SAMPLE_RATE, &words), ["one."]);
+
     }
 
     #[test]

@@ -1,16 +1,34 @@
-# Utterleaf Rust preview for Windows x64
+# Utterleaf for Windows (preview)
 
-1. Extract the whole ZIP to a folder and run `utterleaf-rs.exe`.
-2. Right-click the leaf-and-waveform icon in the Windows notification area to
-   open Settings. If no speech model is installed, download one from Settings.
-3. Hold the shortcut shown in Settings to dictate, then release it to finish.
-   The default is Ctrl+Win. Enable Live typing while speaking in the tray menu
-   to insert confirmed words before release.
+Dictation that runs on your PC. Utterleaf does not upload your voice or text.
 
-Keep the caret in place while dictating. Final cleanup keeps the shared prefix
-and replaces the rest. If a correction starts near the beginning of a long
-take, most of the text can visibly retype. If delivery fails, use Copy last
-dictation from the tray menu within two minutes.
+Two limits: Microsoft's ONNX Runtime has usage telemetry on by default on
+Windows (model, hardware, timing and error details), and dictated text passes
+through the clipboard, so clipboard history or sync can keep a copy if on.
+Needs Windows 10 or 11 on an Intel or AMD 64-bit PC, and a microphone.
 
-Speech recognition runs locally. This portable preview is unsigned. Exit any
-running Utterleaf instance before switching builds.
+## Start
+
+1. Extract the whole ZIP to a folder.
+2. Run `utterleaf-rs.exe`. The preview is not signed, so Windows may show
+   "Windows protected your PC": choose **More info**, then **Run anyway**.
+3. Look for the leaf icon near the clock (it may be under the `^` arrow) and
+   wait until its tooltip says the model is ready.
+
+## Dictate
+
+Click into any text box, **hold Ctrl+Win**, speak, and let go. The text appears
+where your cursor is. A quick tap locks recording; tap again to finish.
+Apps running as administrator do not accept the text; use Copy last dictation.
+
+Right-click the icon for Settings (shortcut, microphone, model) and
+**Live typing while speaking**, which types words before you let go.
+
+## Good to know
+
+- Keep the cursor in place until the text has appeared.
+- If it did not land, choose **Copy last dictation** in the tray menu within two
+  minutes.
+- To quit, right-click the icon. To remove it, quit and delete the folder.
+  Preferences are kept in `%APPDATA%\Utterleaf`.
+- Without a `models` folder beside the app, download a model from Settings.

@@ -1,9 +1,10 @@
 //! Low-latency 16 kHz mono audio capture via Win32 winmm waveIn API.
 //! Zero external crates; automatic Windows resampling to 16 kHz mono 16-bit PCM.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::win32;
 
@@ -11,6 +12,15 @@ pub use crate::wav::{SAMPLE_RATE, decode_wav_16k_bytes, load_wav_16k};
 use crate::wav::MAX_CAPTURE_SAMPLES;
 const CHUNK_SAMPLES: usize = 320; // 20 ms per ping-pong buffer
 const NUM_BUFFERS: usize = 4;
+/// Capture kept after the shortcut is lifted, so a word still being spoken
+/// is not cut off. The Python app uses the same length.
+const RELEASE_TAIL: Duration = Duration::from_millis(160);
+
+const RECORDING: u8 = 0;
+/// Keep the tail and everything the device still holds.
+const FINISH: u8 = 1;
+/// The take is being thrown away.
+const ABORT: u8 = 2;
 
 pub struct Snapshot {
     pub samples: Vec<f32>,
@@ -30,8 +40,7 @@ struct CaptureState {
 
 pub struct Recorder {
     device: String,
-    active: Arc<AtomicBool>,
-    stop_flag: Arc<AtomicBool>,
+    request: Arc<AtomicU8>,
     state: Arc<Mutex<CaptureState>>,
     worker: Option<JoinHandle<()>>,
     stop_event: usize, // HANDLE cast for cross-thread SetEvent
@@ -41,8 +50,7 @@ impl Recorder {
     pub fn new(device: String) -> Self {
         Self {
             device,
-            active: Arc::new(AtomicBool::new(false)),
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            request: Arc::new(AtomicU8::new(RECORDING)),
             state: Arc::new(Mutex::new(CaptureState::default())),
             worker: None,
             stop_event: 0,
@@ -63,7 +71,7 @@ impl Recorder {
             st.rms = 0.0;
             st.error = None;
         }
-        self.stop_flag.store(false, Ordering::Release);
+        self.request.store(RECORDING, Ordering::Release);
         let device_id = resolve_device_id(&self.device);
         let event = unsafe { win32::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
@@ -71,8 +79,7 @@ impl Recorder {
         }
         self.stop_event = event as usize;
 
-        let active = Arc::clone(&self.active);
-        let stop_flag = Arc::clone(&self.stop_flag);
+        let request = Arc::clone(&self.request);
         let state = Arc::clone(&self.state);
         let event_raw = event as usize;
 
@@ -81,7 +88,7 @@ impl Recorder {
         let handle = thread::Builder::new()
             .name("utterleaf-audio".to_string())
             .spawn(move || {
-                capture_thread(device_id, event_raw as win32::HANDLE, active, stop_flag, state, ready_tx);
+                capture_thread(device_id, event_raw as win32::HANDLE, request, state, ready_tx);
             })
             .map_err(|e| format!("Could not start audio thread: {e}"))?;
 
@@ -99,8 +106,18 @@ impl Recorder {
         }
     }
 
+    /// End the take and return all of it. Blocks for the release tail.
     pub fn stop(&mut self) -> Vec<f32> {
-        self.stop_flag.store(true, Ordering::Release);
+        self.end(FINISH)
+    }
+
+    /// End the take at once and discard it.
+    pub fn abort(&mut self) {
+        let _ = self.end(ABORT);
+    }
+
+    fn end(&mut self, request: u8) -> Vec<f32> {
+        self.request.store(request, Ordering::Release);
         if self.stop_event != 0 {
             unsafe {
                 win32::SetEvent(self.stop_event as win32::HANDLE);
@@ -115,15 +132,10 @@ impl Recorder {
             }
             self.stop_event = 0;
         }
-        self.active.store(false, Ordering::Release);
         let mut st = self.state.lock().unwrap();
         st.bars = [0.0; 9];
         st.rms = 0.0;
         std::mem::take(&mut st.samples)
-    }
-
-    pub fn abort(&mut self) {
-        let _ = self.stop();
     }
 
     pub fn levels(&self) -> ([f32; 9], f32) {
@@ -219,8 +231,7 @@ fn resolve_device_id(wanted: &str) -> u32 {
 fn capture_thread(
     device_id: u32,
     event: win32::HANDLE,
-    active: Arc<AtomicBool>,
-    stop_flag: Arc<AtomicBool>,
+    request: Arc<AtomicU8>,
     state: Arc<Mutex<CaptureState>>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
@@ -249,28 +260,25 @@ fn capture_thread(
         return;
     }
 
-    let mut bufs: Vec<Box<[i16; CHUNK_SAMPLES]>> = (0..NUM_BUFFERS)
-        .map(|_| Box::new([0i16; CHUNK_SAMPLES]))
-        .collect();
-    let mut hdrs: Vec<Box<win32::WAVEHDR>> = bufs
+    // Neither vector is resized, so the pointers the device holds stay valid.
+    let mut bufs = vec![[0i16; CHUNK_SAMPLES]; NUM_BUFFERS];
+    let mut hdrs: Vec<win32::WAVEHDR> = bufs
         .iter_mut()
-        .map(|b| {
-            Box::new(win32::WAVEHDR {
-                lp_data: b.as_mut_ptr() as *mut u8,
-                dw_buffer_length: (CHUNK_SAMPLES * 2) as u32,
-                dw_bytes_recorded: 0,
-                dw_user: 0,
-                dw_flags: 0,
-                dw_loops: 0,
-                lp_next: std::ptr::null_mut(),
-                reserved: 0,
-            })
+        .map(|b| win32::WAVEHDR {
+            lp_data: b.as_mut_ptr() as *mut u8,
+            dw_buffer_length: (CHUNK_SAMPLES * 2) as u32,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: 0,
+            dw_loops: 0,
+            lp_next: std::ptr::null_mut(),
+            reserved: 0,
         })
         .collect();
 
     unsafe {
         for hdr in &mut hdrs {
-            let p = hdr.as_mut() as *mut win32::WAVEHDR;
+            let p = hdr as *mut win32::WAVEHDR;
             let sz = std::mem::size_of::<win32::WAVEHDR>() as u32;
             if win32::waveInPrepareHeader(hwi, p, sz) != 0
                 || win32::waveInAddBuffer(hwi, p, sz) != 0
@@ -289,87 +297,230 @@ fn capture_thread(
         }
     }
 
-    active.store(true, Ordering::Release);
     let _ = ready_tx.send(Ok(()));
 
-    let mut scratch = Vec::with_capacity(CHUNK_SAMPLES);
-    while !stop_flag.load(Ordering::Acquire) {
-        unsafe {
-            let _ = win32::WaitForSingleObject(event, 40);
-        }
-        let mut got_any = false;
-        for (idx, hdr) in hdrs.iter_mut().enumerate() {
-            if (hdr.dw_flags & win32::WHDR_DONE) == 0 {
-                continue;
-            }
-            got_any = true;
-            let n = ((hdr.dw_bytes_recorded as usize) / 2).min(CHUNK_SAMPLES);
-            if n > 0 {
-                scratch.clear();
-                let mut sum_sq = 0.0f32;
-                let mut band_energy = [0.0f32; 9];
-                let slice = &bufs[idx][..n];
-                for (i, &s) in slice.iter().enumerate() {
-                    let f = (s as f32) * (1.0 / 32768.0);
-                    scratch.push(f);
-                    sum_sq += f * f;
-                    // Lightweight 9-subband envelope using local temporal slices + derivative emphasis
-                    let b = (i * 9) / n;
-                    let diff = if i > 0 {
-                        (f - (slice[i - 1] as f32) * (1.0 / 32768.0)).abs()
-                    } else {
-                        f.abs()
-                    };
-                    let weight = if b == 4 { 1.35 } else if b == 3 || b == 5 { 1.2 } else { 1.0 };
-                    band_energy[b] += (f.abs() * 0.75 + diff * 0.35) * weight;
-                }
-                let rms = (sum_sq / n as f32).sqrt();
-                let mut st = state.lock().unwrap();
-                if st.samples.len() + scratch.len() > MAX_CAPTURE_SAMPLES {
-                    let drop_n = (st.samples.len() + scratch.len()) - MAX_CAPTURE_SAMPLES;
-                    st.samples.drain(..drop_n);
-                    st.base_sample += drop_n;
-                }
-                st.samples.extend_from_slice(&scratch);
-                st.rms = st.rms * 0.55 + rms * 0.45;
-                let per_band = (n as f32 / 9.0).max(1.0);
-                for b in 0..9 {
-                    let norm = ((band_energy[b] / per_band) * 7.5).clamp(0.0, 1.0);
-                    let target = norm.powf(0.72);
-                    // Fast attack, smooth decay for fluid waveform animation
-                    let cur = st.bars[b];
-                    st.bars[b] = if target > cur {
-                        cur * 0.35 + target * 0.65
-                    } else {
-                        cur * 0.72 + target * 0.28
-                    };
-                }
-            }
-            if !stop_flag.load(Ordering::Acquire) {
-                unsafe {
-                    let p = hdr.as_mut() as *mut win32::WAVEHDR;
-                    let sz = std::mem::size_of::<win32::WAVEHDR>() as u32;
-                    if win32::waveInAddBuffer(hwi, p, sz) != 0 {
-                        state.lock().unwrap().error = Some("Microphone stream interrupted.".to_string());
-                        stop_flag.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = got_any;
+    let mut input = WaveIn { hwi, event, bufs, hdrs, next: 0 };
+    if !capture(&mut input, &request, RELEASE_TAIL, |chunk| absorb(&state, chunk)) {
+        state.lock().unwrap().error = Some("Microphone stream interrupted.".to_string());
     }
 
     unsafe {
-        let _ = win32::waveInReset(hwi);
-        for hdr in &mut hdrs {
-            let p = hdr.as_mut() as *mut win32::WAVEHDR;
+        for hdr in &mut input.hdrs {
+            let p = hdr as *mut win32::WAVEHDR;
             let sz = std::mem::size_of::<win32::WAVEHDR>() as u32;
             if (hdr.dw_flags & win32::WHDR_PREPARED) != 0 {
                 let _ = win32::waveInUnprepareHeader(hwi, p, sz);
             }
         }
-        let _ = win32::waveInClose(hwi);
+        if win32::waveInClose(hwi) != 0 {
+            // The driver may still own the buffers, so leak them.
+            std::mem::forget(input);
+        }
     }
-    active.store(false, Ordering::Release);
+}
+
+/// An input stream that fills queued buffers in order.
+trait Input {
+    /// Wait briefly for more audio.
+    fn wait(&mut self);
+    /// Pass every filled buffer to `sink`, oldest first, queueing it again if
+    /// `requeue`. False when the device refused a buffer.
+    fn drain(&mut self, requeue: bool, sink: &mut impl FnMut(&[i16])) -> bool;
+    /// Stop the stream. Queued buffers come back with whatever they hold.
+    fn halt(&mut self);
+}
+
+/// Capture until asked to end. A finished take keeps the tail and then collects
+/// what the device still holds. False when the stream failed early.
+fn capture(
+    input: &mut impl Input,
+    request: &AtomicU8,
+    tail: Duration,
+    mut sink: impl FnMut(&[i16]),
+) -> bool {
+    let mut healthy = true;
+    while healthy && request.load(Ordering::Acquire) == RECORDING {
+        input.wait();
+        healthy = input.drain(true, &mut sink);
+    }
+    let released = Instant::now();
+    while healthy && request.load(Ordering::Acquire) == FINISH && released.elapsed() < tail {
+        input.wait();
+        healthy = input.drain(true, &mut sink);
+    }
+    input.halt();
+    input.drain(false, &mut sink);
+    healthy
+}
+
+struct WaveIn {
+    hwi: win32::HWAVEIN,
+    event: win32::HANDLE,
+    bufs: Vec<[i16; CHUNK_SAMPLES]>,
+    hdrs: Vec<win32::WAVEHDR>,
+    /// The buffer the device fills next; reading in this order keeps speech in order.
+    next: usize,
+}
+
+impl Input for WaveIn {
+    fn wait(&mut self) {
+        // The event is the one the device was opened with.
+        unsafe {
+            let _ = win32::WaitForSingleObject(self.event, 40);
+        }
+    }
+
+    fn drain(&mut self, requeue: bool, sink: &mut impl FnMut(&[i16])) -> bool {
+        let buffers = self.hdrs.len();
+        for _ in 0..buffers {
+            let hdr = &mut self.hdrs[self.next];
+            if (hdr.dw_flags & win32::WHDR_DONE) == 0 {
+                break;
+            }
+            let n = ((hdr.dw_bytes_recorded as usize) / 2).min(CHUNK_SAMPLES);
+            if n > 0 {
+                sink(&self.bufs[self.next][..n]);
+            }
+            // Read once, even if the device refuses the buffer back.
+            hdr.dw_flags &= !win32::WHDR_DONE;
+            self.next = (self.next + 1) % buffers;
+            if requeue {
+                let p = hdr as *mut win32::WAVEHDR;
+                let sz = std::mem::size_of::<win32::WAVEHDR>() as u32;
+                // The header and its buffer stay alive until the device closes.
+                if unsafe { win32::waveInAddBuffer(self.hwi, p, sz) } != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn halt(&mut self) {
+        // Stop returns the part-filled buffer; reset returns the unused ones.
+        unsafe {
+            let _ = win32::waveInStop(self.hwi);
+            let _ = win32::waveInReset(self.hwi);
+        }
+    }
+}
+
+// Append captured samples and update the level meter.
+fn absorb(state: &Mutex<CaptureState>, slice: &[i16]) {
+    let n = slice.len();
+    let mut scratch = Vec::with_capacity(n);
+    let mut sum_sq = 0.0f32;
+    let mut band_energy = [0.0f32; 9];
+    for (i, &s) in slice.iter().enumerate() {
+        let f = (s as f32) * (1.0 / 32768.0);
+        scratch.push(f);
+        sum_sq += f * f;
+        // Lightweight 9-subband envelope using local temporal slices + derivative emphasis
+        let b = (i * 9) / n;
+        let diff = if i > 0 {
+            (f - (slice[i - 1] as f32) * (1.0 / 32768.0)).abs()
+        } else {
+            f.abs()
+        };
+        let weight = if b == 4 { 1.35 } else if b == 3 || b == 5 { 1.2 } else { 1.0 };
+        band_energy[b] += (f.abs() * 0.75 + diff * 0.35) * weight;
+    }
+    let rms = (sum_sq / n as f32).sqrt();
+    let mut st = state.lock().unwrap();
+    if st.samples.len() + scratch.len() > MAX_CAPTURE_SAMPLES {
+        let drop_n = (st.samples.len() + scratch.len()) - MAX_CAPTURE_SAMPLES;
+        st.samples.drain(..drop_n);
+        st.base_sample += drop_n;
+    }
+    st.samples.extend_from_slice(&scratch);
+    st.rms = st.rms * 0.55 + rms * 0.45;
+    let per_band = (n as f32 / 9.0).max(1.0);
+    for b in 0..9 {
+        let norm = ((band_energy[b] / per_band) * 7.5).clamp(0.0, 1.0);
+        let target = norm.powf(0.72);
+        // Fast attack, smooth decay for fluid waveform animation
+        let cur = st.bars[b];
+        st.bars[b] = if target > cur {
+            cur * 0.35 + target * 0.65
+        } else {
+            cur * 0.72 + target * 0.28
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Fake {
+        /// Filled but not yet read when the shortcut is lifted.
+        filled: VecDeque<i16>,
+        /// Spoken after the lift, one buffer per wait.
+        coming: VecDeque<i16>,
+        /// In the buffer the device is still filling.
+        partial: Option<i16>,
+    }
+
+    impl Input for Fake {
+        fn wait(&mut self) {
+            self.filled.extend(self.coming.pop_front());
+        }
+        fn drain(&mut self, _: bool, sink: &mut impl FnMut(&[i16])) -> bool {
+            for sample in self.filled.drain(..) {
+                sink(&[sample]);
+            }
+            true
+        }
+        fn halt(&mut self) {
+            self.filled.extend(self.partial.take());
+        }
+    }
+
+    fn heard(request: u8) -> Vec<i16> {
+        let mut input = Fake { filled: [1].into(), coming: [2, 3].into(), partial: Some(4) };
+        let mut samples = Vec::new();
+        let tail = Duration::from_millis(50);
+        assert!(capture(&mut input, &AtomicU8::new(request), tail, |c| samples.extend_from_slice(c)));
+        samples
+    }
+
+    #[test]
+    fn lifting_the_shortcut_keeps_the_last_words() {
+        assert_eq!(heard(FINISH), [1, 2, 3, 4]);
+    }
+
+    // Draining without requeueing makes no device calls, so the real buffer
+    // order can be checked without a microphone.
+    #[test]
+    fn device_buffers_drain_oldest_first_including_the_part_filled_one() {
+        let header = |samples: u32, flags: u32| win32::WAVEHDR {
+            lp_data: std::ptr::null_mut(),
+            dw_buffer_length: (CHUNK_SAMPLES * 2) as u32,
+            dw_bytes_recorded: samples * 2,
+            dw_user: 0,
+            dw_flags: flags,
+            dw_loops: 0,
+            lp_next: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        let done = win32::WHDR_DONE;
+        let mut input = WaveIn {
+            hwi: std::ptr::null_mut(),
+            event: std::ptr::null_mut(),
+            bufs: (0..4).map(|i| [i; CHUNK_SAMPLES]).collect(),
+            // Buffer 2 is oldest; 0 is part-filled and 1 came back empty.
+            hdrs: vec![header(1, done), header(0, done), header(2, done), header(2, done)],
+            next: 2,
+        };
+        let mut heard = Vec::new();
+        assert!(input.drain(false, &mut |c| heard.extend_from_slice(c)));
+        assert_eq!(heard, [2, 2, 3, 3, 0]);
+    }
+
+    #[test]
+    fn cancel_does_not_wait_for_more_speech() {
+        assert_eq!(heard(ABORT), [1, 4]);
+    }
 }

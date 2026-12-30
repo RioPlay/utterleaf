@@ -55,7 +55,7 @@ pub enum TrayStatus {
 
 #[derive(Clone, Debug)]
 pub enum TrayAction {
-    ToggleDictation,
+    ToggleDictation(Option<usize>),
     SetMode(&'static str),
     ToggleLiveTyping,
     CopyLast,
@@ -256,6 +256,9 @@ impl TrayWindowState {
 
             let mut pt = POINT::default();
             win32::GetCursorPos(&mut pt);
+            // The popup makes its hidden owner foreground. Keep the editor
+            // that was active before transferring focus to the menu.
+            let foreground = win32::GetForegroundWindow();
             win32::SetForegroundWindow(hwnd);
             let cmd = win32::TrackPopupMenu(
                 menu,
@@ -269,7 +272,13 @@ impl TrayWindowState {
             win32::DestroyMenu(menu);
 
             let action = match cmd {
-                CMD_TOGGLE_DICTATION => Some(TrayAction::ToggleDictation),
+                CMD_TOGGLE_DICTATION => {
+                    let target = if foreground == hwnd { std::ptr::null_mut() } else { foreground };
+                    if !target.is_null() && win32::GetForegroundWindow() == hwnd {
+                        win32::SetForegroundWindow(target);
+                    }
+                    Some(TrayAction::ToggleDictation(Some(target as usize)))
+                },
                 CMD_MODE_HOLD => Some(TrayAction::SetMode("hold")),
                 CMD_MODE_HYBRID => Some(TrayAction::SetMode("hybrid")),
                 CMD_MODE_TOGGLE => Some(TrayAction::SetMode("toggle")),
@@ -312,7 +321,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_TRAY_IPC_CMD => {
                 let action = match wparam {
-                    IPC_TOGGLE => Some(TrayAction::ToggleDictation),
+                    IPC_TOGGLE => Some(TrayAction::ToggleDictation(None)),
                     IPC_SETTINGS => Some(TrayAction::OpenSettings),
                     IPC_COPY_LAST => Some(TrayAction::CopyLast),
                     IPC_FORGET_LAST => Some(TrayAction::ForgetLast),

@@ -33,7 +33,7 @@ try {
     cargo rustc --release --locked --target-dir $output --bin utterleaf-rs -- -C "link-arg=$resource"
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the tray application.' }
 
-    $staged = .\stage-portable.ps1 -RuntimeDir $runtime -Destination $folder -BuildDir (Join-Path $output 'release')
+    $staged = .\stage-portable.ps1 -RuntimeDir $runtime -Destination $folder -BuildDir (Join-Path $output 'release') -VcRuntimeDir (Join-Path $env:SystemRoot 'System32')
     $doctor = & (Join-Path $staged 'utterleaf-rs-cli.exe') --doctor
     $doctor | Write-Host
     if ($LASTEXITCODE -ne 0 -or !($doctor -match '^\s*onnxruntime\s*:\s*found')) {

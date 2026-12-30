@@ -7,6 +7,7 @@
 //!   2. `encoder-model.int8.onnx`       (mel features -> 1024-dim acoustic frames @ 80ms)
 //!   3. `decoder_joint-model.int8.onnx` (stateful 2-layer LSTM greedy TDT loop -> tokens + timestamps)
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 
@@ -723,15 +724,11 @@ impl ParakeetEngine {
             return Ok(TranscribeResult::default());
         }
 
-        // Chunk very long audio (>25s) cleanly into 24s windows with zero dropped samples
-        const MAX_CHUNK: usize = SAMPLE_RATE * 24;
         if audio.len() > MAX_CHUNK {
             let mut all_text = Vec::new();
             let mut all_words = Vec::new();
-            let mut offset = 0usize;
-            while offset < audio.len() {
-                let end = (offset + MAX_CHUNK).min(audio.len());
-                let res = self.transcribe_chunk(&audio[offset..end])?;
+            for (offset, chunk) in chunks(audio) {
+                let res = self.transcribe_chunk(&chunk)?;
                 let base_sec = offset as f32 / SAMPLE_RATE as f32;
                 if !res.text.is_empty() {
                     all_text.push(res.text);
@@ -741,7 +738,6 @@ impl ParakeetEngine {
                     w.end += base_sec;
                     all_words.push(w);
                 }
-                offset = end;
             }
             return Ok(TranscribeResult {
                 text: all_text.join(" "),
@@ -993,6 +989,23 @@ impl Drop for ParakeetEngine {
     }
 }
 
+/// Longest piece given to the model at once.
+const MAX_CHUNK: usize = SAMPLE_RATE * 24;
+/// The preprocessor rejects a few milliseconds of audio, which failed the
+/// whole take when it was what remained after the last full chunk.
+const MIN_CHUNK: usize = SAMPLE_RATE / 2;
+
+// Split long audio with no samples dropped, padding a short remainder.
+fn chunks(audio: &[f32]) -> impl Iterator<Item = (usize, Cow<'_, [f32]>)> {
+    audio.chunks(MAX_CHUNK).enumerate().map(|(i, chunk)| {
+        let mut chunk = Cow::Borrowed(chunk);
+        if chunk.len() < MIN_CHUNK {
+            chunk.to_mut().resize(MIN_CHUNK, 0.0);
+        }
+        (i * MAX_CHUNK, chunk)
+    })
+}
+
 #[inline]
 fn argmax(slice: &[f32]) -> usize {
     let mut best_idx = 0usize;
@@ -1099,11 +1112,18 @@ fn assemble_words(
                 cur_end = en;
             }
         } else {
+            // Punctuation can arrive after a long pause. Such a late mark
+            // says nothing about when the word ended.
+            let late_mark = !cur_word.is_empty()
+                && st > cur_end + 0.5
+                && !piece.chars().any(char::is_alphanumeric);
             if cur_word.is_empty() {
                 cur_start = st;
             }
             cur_word.push_str(piece);
-            cur_end = en;
+            if !late_mark {
+                cur_end = en;
+            }
         }
     }
     if !cur_word.is_empty() {
@@ -1135,7 +1155,7 @@ mod tests {
             "!".into(),
             "<blk>".into(),
         ];
-        let res = assemble_words(&vocab, &[1, 2, 3, 4, 5], &[0, 2, 4, 6, 8], &[2, 3, 6, 8, 9], 8);
+        let res = assemble_words(&vocab, &[1, 2, 3, 4, 5], &[0, 2, 4, 6, 90], &[2, 3, 6, 8, 91], 8);
         assert_eq!(res.text, "Hello, world!");
         assert_eq!(res.words.len(), 2);
         assert_eq!(res.words[0].word, "Hello,");
@@ -1143,7 +1163,14 @@ mod tests {
         assert!((res.words[0].end - 0.24).abs() < 1e-5);
         assert_eq!(res.words[1].word, "world!");
         assert!((res.words[1].start - 0.32).abs() < 1e-5);
-        assert!((res.words[1].end - 0.72).abs() < 1e-5);
+        assert!((res.words[1].end - 0.64).abs() < 1e-5, "late punctuation");
+    }
+
+    #[test]
+    fn a_short_remainder_is_padded_instead_of_failing_the_take() {
+        let audio = vec![0.1; MAX_CHUNK + 160];
+        let pieces: Vec<_> = chunks(&audio).map(|(at, c)| (at, c.len())).collect();
+        assert_eq!(pieces, [(0, MAX_CHUNK), (MAX_CHUNK, MIN_CHUNK)]);
     }
 
     #[test]

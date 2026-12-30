@@ -105,7 +105,16 @@ pub fn onnx_model_dir(model: &str) -> PathBuf {
         "parakeet-v3" => "onnx-parakeet-v3",
         _ => "onnx-parakeet-v2",
     };
-    models_dir().join(clean)
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    pick_model_dir(clean, beside_exe.as_deref(), &models_dir())
+}
+
+/// A model shipped in the app's own `models` folder wins over the downloaded one.
+fn pick_model_dir(folder: &str, app_dir: Option<&Path>, user_models: &Path) -> PathBuf {
+    app_dir
+        .map(|dir| dir.join("models").join(folder))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| user_models.join(folder))
 }
 
 #[cfg(windows)]
@@ -594,6 +603,19 @@ pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_shipped_beside_the_app_wins() {
+        let root = std::env::temp_dir().join(format!("utterleaf-bundled-{}", std::process::id()));
+        let shipped = root.join("app/models/onnx-parakeet-v2");
+        std::fs::create_dir_all(&shipped).unwrap();
+        let user = root.join("user");
+        let app = root.join("app");
+        let pick = |name| pick_model_dir(name, Some(&app), &user);
+        assert_eq!(pick("onnx-parakeet-v2"), shipped);
+        assert_eq!(pick("onnx-parakeet-v3"), user.join("onnx-parakeet-v3"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn config_round_trip_and_fail_closed_network() {

@@ -32,6 +32,7 @@ impl HotkeyMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Start,
+    StartFromTray(usize),
     Lock,
     Stop,
     Cancel,
@@ -440,7 +441,7 @@ impl HotkeyWatcher {
         st.pressed_at = None;
     }
 
-    pub fn toggle_manual(&self) {
+    pub fn toggle_manual(&self, target: Option<usize>) {
         let mut st = self.state.lock().unwrap();
         if st.recording {
             st.recording = false;
@@ -449,7 +450,8 @@ impl HotkeyWatcher {
         } else {
             st.recording = true;
             st.locked = true;
-            let _ = st.tx.send(HotkeyEvent::Start);
+            let event = target.map_or(HotkeyEvent::Start, HotkeyEvent::StartFromTray);
+            let _ = st.tx.send(event);
         }
     }
 }
@@ -490,6 +492,28 @@ mod tests {
             tx,
         };
         (state, rx)
+    }
+
+    #[test]
+    fn manual_toggle_carries_tray_target_and_keeps_ipc_start() {
+        let (state, rx) = right_ctrl_state(HotkeyMode::Hold);
+        let watcher = HotkeyWatcher {
+            state: Arc::new(Mutex::new(state)),
+            thread_id: Arc::new(AtomicU32::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        };
+
+        watcher.toggle_manual(Some(42));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartFromTray(42)));
+        watcher.toggle_manual(Some(99));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        watcher.toggle_manual(None);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Start));
+        watcher.toggle_manual(None);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        watcher.toggle_manual(Some(0));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartFromTray(0)));
     }
 
     #[test]

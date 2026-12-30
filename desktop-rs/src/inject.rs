@@ -13,6 +13,8 @@ pub struct LastDelivery {
     pub target_hwnd: usize,
     pub delivered_at: Instant,
     pub char_len: usize,
+    /// Whether the text before this delivery still needed a separating space.
+    pub space_before: bool,
 }
 
 impl LastDelivery {
@@ -151,38 +153,65 @@ fn os_delivery_inputs(payload: &[win32::INPUT]) -> Vec<win32::INPUT> {
     delivery_inputs(payload, |vk| unsafe { win32::GetAsyncKeyState(i32::from(vk)) < 0 })
 }
 
-/// Paste text into the active window via clipboard + Ctrl+V, optionally restoring prior clipboard text.
-pub fn paste_text(text: &str, restore_clipboard: bool) -> bool {
+// Clipboard I/O may block, so recheck focus after publication.
+fn paste_if_focused(
+    focused: impl Fn() -> bool,
+    publish: impl FnOnce() -> bool,
+    send: impl FnOnce() -> bool,
+) -> bool {
+    focused() && publish() && focused() && send()
+}
+
+fn target_is_foreground(expected_hwnd: usize) -> bool {
+    // GetForegroundWindow takes no arguments and returns a handle or null.
+    expected_hwnd != 0 && unsafe { win32::GetForegroundWindow() as usize == expected_hwnd }
+}
+
+/// Paste into the window captured at the start of the take.
+pub fn paste_text(text: &str, restore_clipboard: bool, expected_hwnd: usize) -> bool {
     if text.is_empty() {
         return true;
     }
-    let previous = if restore_clipboard { read_clipboard_text() } else { None };
-    if !write_clipboard_text(text) {
-        return false;
-    }
-    let seq_after_write = unsafe { win32::GetClipboardSequenceNumber() };
 
+    let focused = || target_is_foreground(expected_hwnd);
     let paste_keys = [
         key_vk_input(win32::VK_CONTROL, 0),
         key_vk_input(b'V' as u16, 0),
         key_vk_input(b'V' as u16, win32::KEYEVENTF_KEYUP),
         key_vk_input(win32::VK_CONTROL, win32::KEYEVENTF_KEYUP),
     ];
-    if !send_inputs(&os_delivery_inputs(&paste_keys)) {
-        return false;
-    }
+    let mut restore = None;
+    let pasted = paste_if_focused(
+        focused,
+        || {
+            let previous = if restore_clipboard { read_clipboard_text() } else { None };
+            if !focused() || !write_clipboard_text(text) {
+                return false;
+            }
+            if let Some(previous) = previous {
+                // Take the sequence number for the clipboard content just published.
+                restore = Some((previous, unsafe { win32::GetClipboardSequenceNumber() }));
+            }
+            true
+        },
+        || {
+            let batch = os_delivery_inputs(&paste_keys);
+            focused() && send_inputs(&batch)
+        },
+    );
 
-    if let Some(prev) = previous {
+    if let Some((previous, sequence)) = restore {
         std::thread::spawn(move || {
+            // A partial batch may already have queued Ctrl+V.
             std::thread::sleep(Duration::from_millis(140));
-            // Only restore if nobody else modified the clipboard since our write
-            let seq_now = unsafe { win32::GetClipboardSequenceNumber() };
-            if seq_now == seq_after_write {
-                let _ = write_clipboard_text(&prev);
+            // Only restore if nobody else modified the clipboard since our write.
+            let current = unsafe { win32::GetClipboardSequenceNumber() };
+            if current == sequence {
+                let _ = write_clipboard_text(&previous);
             }
         });
     }
-    true
+    pasted
 }
 
 /// Stream confirmed Unicode text directly into the verified foreground window via `SendInput`.
@@ -216,7 +245,7 @@ fn replace_tail(delete: usize, text: &str, expected_hwnd: usize) -> bool {
     if delete > 4000 || expected_hwnd == 0 {
         return false;
     }
-    let focused = || unsafe { win32::GetForegroundWindow() as usize == expected_hwnd };
+    let focused = || target_is_foreground(expected_hwnd);
     if !focused() {
         return false;
     }
@@ -277,6 +306,36 @@ fn key_unicode_input(unit: u16, flags: u32) -> win32::INPUT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_checks_focus_before_clipboard_and_before_dispatch() {
+        use std::cell::Cell;
+
+        assert!(!paste_if_focused(|| false, || panic!("unexpected clipboard write"), || {
+            panic!("unexpected paste")
+        }));
+
+        let focused = Cell::new(true);
+        assert!(!paste_if_focused(
+            || focused.get(),
+            || {
+                focused.set(false);
+                true
+            },
+            || panic!("paste after focus moved"),
+        ));
+
+        let sent = Cell::new(false);
+        assert!(paste_if_focused(
+            || true,
+            || true,
+            || {
+                sent.set(true);
+                true
+            },
+        ));
+        assert!(sent.get());
+    }
 
     #[test]
     fn tail_keeps_shared_utf8_prefix_and_counts_scalars() {

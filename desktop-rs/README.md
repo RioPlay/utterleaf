@@ -23,6 +23,10 @@ With the standalone **Right Ctrl** shortcut in **Hold** mode, hold Right Ctrl
 to dictate and use Left Ctrl for application shortcuts. Utterleaf Settings
 can still receive Right Ctrl when recording a shortcut.
 
+Final paste checks that the window where you started dictation is still
+foreground. If the check fails, use **Copy last dictation** from the tray
+within two minutes.
+
 During long sentences the preview moves forward at confirmed words, retaining
 overlapping audio. If recognition falls behind the ten-second preview window,
 preview continues and release rechecks the whole take. Unstable recognition can
