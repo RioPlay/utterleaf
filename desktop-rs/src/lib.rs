@@ -7,6 +7,12 @@ pub mod audio;
 #[cfg(windows)]
 pub mod beep;
 pub mod config;
+#[cfg(any(target_os = "macos", test))]
+pub mod dictation;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "macos")]
+mod verified_model;
 #[cfg(windows)]
 pub mod download;
 #[cfg(windows)]

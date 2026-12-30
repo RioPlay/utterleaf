@@ -1,8 +1,9 @@
 # Utterleaf Native Rust Desktop Port (`desktop-rs/`)
 
-Zero-dependency native Windows port of Utterleaf desktop dictation.
+Native Rust dictation with zero external Cargo crates. The Windows preview and
+Apple Silicon developer build share a local speech engine. Linux has an offline CLI.
 
-## Design & Engineering Contracts
+## Windows design and engineering contracts
 
 - **Zero external Cargo crates (`dependencies = {}`)**: pure Rust `std`, direct Win32 C-ABI bindings (`win32.rs`), direct dynamic `onnxruntime.dll` C-API vtable dispatch (`ort.rs` via `LoadLibraryW` + `OrtGetApiBase()->GetApi(17)`), and OS-native TLS 1.3 model downloads via `winhttp.dll` (`download.rs`).
 - **Dual native binaries (~892 KB each, stripped fat-LTO)**:
@@ -89,9 +90,9 @@ This local folder is unsigned and has not been tested on a clean Windows VM.
 
 ## Rust-only desktop release
 
-The current preview targets Windows x64. macOS and Linux each need native
-microphone capture, global shortcuts, delivery, desktop integration and
-packaging before they enter the Rust release matrix.
+The current public preview targets Windows x64. The ad-hoc signed Mac build
+is for local testing. Native editor and device checks, Developer ID signing
+and notarization are still outstanding. Linux desktop support is pending.
 
 Use the shared Utterleaf leaf-and-waveform mark for the tray, Settings and
 Windows executable. Refresh the tray artwork from the repo root with
@@ -112,6 +113,76 @@ On macOS and Linux, build the offline CLI with
 `cargo build --release --locked --bin utterleaf-rs-cli`. Set
 `UTTERLEAF_ORT_LIBRARY` to the absolute path of a trusted local ONNX Runtime
 library. The CLI supports `--doctor` and `--transcribe-wav`, using the same
-verified local model layout and cleanup as Windows. The native engine
-workflow checks library loading on macOS arm64 and Linux x64. Desktop
-capture, shortcuts and delivery on those platforms are still in development.
+local model layout and cleanup as Windows. On macOS the CLI and app check
+the SHA-256 of each model file and use those exact bytes. The native engine
+workflow checks runtime loading on macOS arm64 and Linux x64.
+
+## Apple Silicon menu bar app (developer build)
+
+Requires macOS 14 or newer, Xcode Command Line Tools and native arm64 Rust.
+From `desktop-rs`, run the following with a local copy of the pinned
+[ONNX Runtime 1.28.0 wheel](https://files.pythonhosted.org/packages/4e/eb/952314c451d9463e5c9aed9978eec76cf32930d407d9ab8700dd0f4ea1ea/onnxruntime-1.28.0-cp314-cp314-macosx_14_0_arm64.whl).
+No Python install or network access is needed by the script or app.
+
+```sh
+bash build-macos.sh "$HOME/Downloads/onnxruntime-1.28.0-cp314-cp314-macosx_14_0_arm64.whl"
+open target/Utterleaf.app
+```
+
+The script verifies the wheel, includes its runtime and notices, then signs
+the library and app ad hoc. Move an existing output aside before rebuilding.
+Without a wheel, supply a trusted absolute dylib path in `ort_path` in
+`config.toml`, or set `UTTERLEAF_ORT_LIBRARY` when launching the bundled
+executable from Terminal. A bundled library takes precedence. The portable
+engine workflow packages a ZIP with this runtime and no speech weights.
+Gatekeeper may block downloaded developer builds. Build locally for testing.
+
+Install the five files from the exact
+[Parakeet v2 export](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/tree/onnx-asr-v0.13)
+in `~/Library/Application Support/Utterleaf/models/onnx-parakeet-v2/`.
+Use the actual file contents, including the large ONNX files.
+
+- `config.json` and `vocab.txt`
+- `nemo128.onnx`, `encoder-model.int8.onnx` and `decoder_joint-model.int8.onnx`
+
+For [v3](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/tree/onnx-asr-v0.13)
+use `onnx-parakeet-v3` and set `model = "parakeet-v3"` in
+`~/Library/Application Support/Utterleaf/config.toml`. Reopen after changing
+files. Recording stays disabled if the runtime is missing or the model fails verification.
+Open the menu for the error. Keep model files outside the signed bundle.
+
+### Try it in TextEdit
+
+1. Open a blank document. From the Utterleaf menu choose **Allow Accessibility
+   for insertion**. In System Settings → Privacy & Security, allow Utterleaf
+   under Accessibility. If denied, dictation remains available for manual copy.
+2. Hold **Control-Shift-Space** to request Microphone access. Release and
+   grant permission, then press again to record. A denial blocks capture.
+   Change it under Privacy & Security → Microphone. Reopen if prompted.
+   The registered shortcut needs no Input Monitoring permission. If unavailable,
+   free the shortcut and reopen. The app never installs a keyboard monitor.
+3. Wait for **Listening**, speak a short sentence and release on the last
+   word. Check **Processing**, the last word, and a single insertion. Only
+   the default microphone is used. A 160 ms tail, pending audio and half a
+   second of silence go into the final local decode. Wait for completion
+   before the next hold. Overlapping holds are ignored. Cancel recording
+   discards the take. The capture limit is ten minutes.
+4. Repeat and switch apps before release. Neither editor should receive the
+   second take. Choose **Copy last dictation** within two minutes and verify
+   the words, then **Quit Utterleaf**. Only explicit Copy writes to the
+   clipboard. It replaces its contents and the copy may outlive the timer.
+
+Insertion targets the original, still-focused Accessibility text field or
+text area via `AXSelectedText`. Keep the caret in place. A selection may be
+replaced. Secure fields, unsupported editors, permission loss or a changed
+target leave text for manual copy. Review the editor before pasting after
+an error. Interrupted takes can yield partial text. There is one in-memory
+slot, replaced by the next nonempty result. A failed decode leaves the prior
+slot intact. No transcript log, live typing, edits to earlier takes, settings
+window, overlay or in-app download is included.
+
+**Verification boundary.** Windows checks covered controller behavior with
+fake input and editors. Apple Silicon Rust code was cross-checked and compiled
+as a library on Windows. Native linking, ad-hoc signing, permission prompts,
+real audio and final-word accuracy, physical shortcut handling, editor
+delivery and clipboard behavior still need a Mac.

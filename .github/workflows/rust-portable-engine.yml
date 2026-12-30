@@ -40,7 +40,7 @@ jobs:
         run: |
           cargo test --locked --lib
           cargo build --release --locked --bin utterleaf-rs-cli
-      - name: Verify native ONNX Runtime loading
+      - name: Verify native ONNX Runtime loading and package the macOS app
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -62,3 +62,14 @@ jobs:
           unzip -q "$scratch/runtime.zip" 'onnxruntime/capi/*' -d "$scratch"
           export UTTERLEAF_ORT_LIBRARY="$scratch/onnxruntime/capi/$LIBRARY_NAME"
           "$cli" --doctor | grep -Fx 'ONNX Runtime 1.28.0'
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bash build-macos.sh "$scratch/runtime.zip"
+            ditto -c -k --keepParent target/Utterleaf.app target/Utterleaf-macOS-arm64.zip
+          fi
+      - name: Upload ad-hoc signed Apple Silicon app
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Utterleaf-macOS-arm64
+          path: desktop-rs/target/Utterleaf-macOS-arm64.zip
+          if-no-files-found: error

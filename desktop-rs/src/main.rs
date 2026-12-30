@@ -1,6 +1,6 @@
 //! Windowless desktop GUI entrypoint (`utterleaf-rs.exe` — no console window flash!).
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
 fn main() {
@@ -12,8 +12,13 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn main() {
-    eprintln!("Utterleaf's desktop interface currently requires Windows. Use utterleaf-rs-cli for offline WAV transcription.");
+    utterleaf_core::macos::run();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() {
+    eprintln!("Utterleaf's desktop interface requires Windows or macOS. Use utterleaf-rs-cli for offline WAV transcription.");
     std::process::exit(2);
 }

@@ -735,6 +735,7 @@ pub fn foreground_window() -> HWND {
 }
 
 /// Return `"executable.exe Window Title"` for the captured window.
+#[expect(clippy::not_unsafe_ptr_arg_deref, reason = "Win32 treats HWND as an opaque identifier, never a dereferenceable address")]
 pub fn window_app_identity(hwnd: HWND) -> String {
     unsafe {
         if hwnd.is_null() {

@@ -33,6 +33,7 @@ const MAX_TOKENS_PER_STEP: usize = 10;
 // Exact immutable OrtApi vtable slot indices (verified against onnxruntime_c_api.h).
 const SLOT_GET_ERROR_MESSAGE: usize = 2;
 const SLOT_CREATE_ENV: usize = 3;
+#[cfg(not(target_os = "macos"))]
 const SLOT_CREATE_SESSION: usize = 7;
 const SLOT_RUN: usize = 9;
 const SLOT_CREATE_SESSION_OPTIONS: usize = 10;
@@ -189,11 +190,20 @@ fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
     const LIBRARY: &str = "libonnxruntime.so";
 
     let explicit = [
+        #[cfg(target_os = "macos")]
+        std::env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?;
+            (dir.file_name()? == "MacOS").then(|| dir.join("../Frameworks").join(LIBRARY))
+        }),
         std::env::var_os("UTTERLEAF_ORT_LIBRARY").map(PathBuf::from),
         (!configured_path.is_empty()).then(|| PathBuf::from(configured_path)),
         std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(LIBRARY))),
     ];
-    explicit.into_iter().flatten().find(|path| path.is_file())
+    explicit.into_iter().flatten().find(|path| {
+        #[cfg(target_os = "macos")]
+        if !path.is_absolute() { return false; }
+        path.is_file()
+    })
 }
 
 #[cfg(unix)]
@@ -207,7 +217,7 @@ unsafe extern "C" {
 
 #[cfg(windows)]
 type OrtPathChar = u16;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 type OrtPathChar = c_char;
 
 /// Owns the native library for the entire lifetime of its ORT function table.
@@ -379,6 +389,22 @@ impl OrtApiTable {
         }
     }
 
+    // Keep verified bytes alive through CreateSessionFromArray. Reopening the
+    // model by path here would let a file swap bypass verification.
+    #[cfg(target_os = "macos")]
+    unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
+        let bytes = crate::verified_model::read(path)?;
+        let mut session = std::ptr::null_mut();
+        // ORT v17, slot 8. The default session options copy model data.
+        unsafe {
+            let create: unsafe extern "system" fn(OrtEnvPtr, *const c_void, usize, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
+                std::mem::transmute(self.slot(8));
+            self.check(create(env, bytes.as_ptr().cast(), bytes.len(), opts, &mut session))?;
+        }
+        Ok(session)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
         unsafe {
             let f: unsafe extern "system" fn(OrtEnvPtr, *const OrtPathChar, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
@@ -600,30 +626,48 @@ pub struct ParakeetEngine {
 
 unsafe impl Send for ParakeetEngine {}
 
-impl ParakeetEngine {
-    pub fn load(model_name: &str, ort_dll_override: &str) -> Result<Self, String> {
-        let status = inspect_model(model_name);
-        if !status.installed {
-            if !status.compatible {
-                return Err(format!(
-                    "Model '{}' has incompatible config.json schema. Re-download the onnx-asr-v0.13 pack.",
-                    model_name
-                ));
-            }
+#[cfg(not(target_os = "macos"))]
+fn installed_model_dir(model_name: &str) -> Result<PathBuf, String> {
+    let status = inspect_model(model_name);
+    if !status.installed {
+        if !status.compatible {
             return Err(format!(
-                "Model '{}' is not installed in {} (missing: {}).",
-                model_name,
-                status.dir.display(),
-                status.missing.join(", ")
+                "Model '{}' has incompatible config.json schema. Re-download the onnx-asr-v0.13 pack.",
+                model_name
             ));
         }
+        return Err(format!(
+            "Model '{}' is not installed in {} (missing: {}).",
+            model_name,
+            status.dir.display(),
+            status.missing.join(", ")
+        ));
+    }
+    Ok(status.dir)
+}
+
+impl ParakeetEngine {
+    pub fn load(model_name: &str, ort_dll_override: &str) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let dir = config::onnx_model_dir(model_name);
+        #[cfg(not(target_os = "macos"))]
+        let dir = installed_model_dir(model_name)?;
         let dll_path = find_onnxruntime_dll(ort_dll_override).ok_or_else(|| {
             "ONNX Runtime library missing. Configure a local runtime path or place the runtime beside the executable.".to_string()
         })?;
 
         let api = OrtApiTable::load(&dll_path)?;
-        let (vocab, blank_idx) = load_vocab(&status.dir.join("vocab.txt"))?;
-        let subsampling_factor = parse_subsampling_factor(&status.dir.join("config.json"));
+        #[cfg(target_os = "macos")]
+        let ((vocab, blank_idx), subsampling_factor) = {
+            let config = crate::verified_model::read(&dir.join("config.json"))?;
+            let vocab = crate::verified_model::read(&dir.join("vocab.txt"))?;
+            (parse_vocab(std::str::from_utf8(&vocab).map_err(|_| "Invalid vocabulary")?)?,
+             subsampling(std::str::from_utf8(&config).map_err(|_| "Invalid config")?))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let ((vocab, blank_idx), subsampling_factor) = (
+            load_vocab(&dir.join("vocab.txt"))?, parse_subsampling_factor(&dir.join("config.json")),
+        );
 
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = (cpus / 2).clamp(2, 8) as i32;
@@ -647,15 +691,15 @@ impl ParakeetEngine {
             };
 
             let load_all = || -> Result<(OrtSessionPtr, OrtSessionPtr, OrtSessionPtr), String> {
-                let preproc = api.create_session(env, &status.dir.join("nemo128.onnx"), opts)?;
-                let encoder = match api.create_session(env, &status.dir.join("encoder-model.int8.onnx"), opts) {
+                let preproc = api.create_session(env, &dir.join("nemo128.onnx"), opts)?;
+                let encoder = match api.create_session(env, &dir.join("encoder-model.int8.onnx"), opts) {
                     Ok(s) => s,
                     Err(e) => {
                         api.release_session(preproc);
                         return Err(e);
                     }
                 };
-                let decoder = match api.create_session(env, &status.dir.join("decoder_joint-model.int8.onnx"), opts) {
+                let decoder = match api.create_session(env, &dir.join("decoder_joint-model.int8.onnx"), opts) {
                     Ok(s) => s,
                     Err(e) => {
                         api.release_session(encoder);
@@ -1019,9 +1063,14 @@ fn argmax(slice: &[f32]) -> usize {
     best_idx
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn load_vocab(path: &Path) -> Result<(Vec<String>, i32), String> {
-    const MAX_VOCAB_ID: usize = 250_000;
     let content = std::fs::read_to_string(path).map_err(|e| format!("Could not read vocab.txt: {e}"))?;
+    parse_vocab(&content)
+}
+
+fn parse_vocab(content: &str) -> Result<(Vec<String>, i32), String> {
+    const MAX_VOCAB_ID: usize = 250_000;
     let mut pairs: Vec<(usize, String)> = Vec::with_capacity(2048);
     let mut max_id = 0usize;
     let mut blank_idx: Option<i32> = None;
@@ -1053,10 +1102,15 @@ fn load_vocab(path: &Path) -> Result<(Vec<String>, i32), String> {
     Ok((vocab, blank))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse_subsampling_factor(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 8;
     };
+    subsampling(&text)
+}
+
+fn subsampling(text: &str) -> usize {
     if let Some(pos) = text.find("subsampling_factor") {
         let tail = &text[pos..];
         if let Some(colon) = tail.find(':') {

@@ -32,3 +32,33 @@ A final release requires all advertised archives to pass native runtime and
 signature checks from one versioned source revision. Signing accounts,
 identity validation and required access are prerequisites. Keep credentials
 out of commits, artifacts and logs.
+
+## Apple Silicon developer milestone
+
+Build a local hold-to-dictate menu bar app in `desktop-rs`. Keep the
+release-only controller independent of the Mac capture, shortcut, permission
+and insertion code. Keep Windows behavior intact. Only verified local model
+bytes enter the Mac engine. No ambient input, automatic clipboard writes,
+downloads, live typing, settings window or publication.
+
+The acceptance check is one complete sentence in TextEdit with the last word
+intact. Switching apps must leave both editors untouched and the take
+available for Copy. Also check permission denial, missing files, cancellation,
+expiry and Quit using the [Mac instructions](../../../desktop-rs/README.md#apple-silicon-menu-bar-app-developer-build).
+Stop at an ad-hoc signed developer artifact and keep native results pending
+until the checks run on Apple Silicon.
+
+From `desktop-rs`, use the working stable toolchain for these checks.
+
+```text
+cargo check --offline --locked --all-targets
+cargo clippy --offline --locked --all-targets
+cargo test --offline --locked --lib -- app::tests streaming::tests inject::tests hotkey::tests ort:: audio:: config:: dictation::
+cargo check --offline --locked --all-targets --target aarch64-apple-darwin
+cargo clippy --offline --locked --all-targets --target aarch64-apple-darwin
+cargo build --offline --locked --lib --target aarch64-apple-darwin
+```
+
+The macOS portable-engine job runs library tests, links the app and stages
+the signed bundle with the verified runtime. CI and hardware results are
+separate gates. No Linux backend is included in this milestone.
