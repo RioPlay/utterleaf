@@ -10,6 +10,7 @@ from utterleaf.transcribe import (
     request_final,
     transcribe,
     transcribe_preview,
+    transcribe_stream,
 )
 
 
@@ -46,6 +47,23 @@ def test_transcribe_retries_on_cublas(monkeypatch) -> None:
     text = transcribe(np.ones(1600, dtype=np.float32), Config())
     assert text == "hello"
     assert calls["n"] == 2
+
+
+def test_transcribe_stream_uses_normalized_language(monkeypatch) -> None:
+    # The live draft and the final decode must request the same language code.
+    captured: dict = {}
+
+    class Model:
+        def transcribe(self, audio, **kwargs):
+            captured.update(kwargs)
+            return ([], None)
+
+    clear_final()
+    audio = (np.sin(np.arange(8000) / 40.0) * 0.3).astype(np.float32)
+    monkeypatch.setattr("utterleaf.transcribe.peek_engine", lambda: CTranslateEngine(Model()))
+
+    assert transcribe_stream(audio, Config(language="English")) == []
+    assert captured["language"] == "en"
 
 
 def test_preview_skips_when_final_requested() -> None:

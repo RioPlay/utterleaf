@@ -272,7 +272,9 @@ def transcribe_stream(
             _infer_lock.release()
     if not isinstance(engine, CTranslateEngine):
         return None
-    language = None if cfg.language.lower() in {"auto", ""} else cfg.language
+    # Same normalization as every other decode path, so a live draft and the
+    # final decode can never request different languages.
+    language = _requested_language(cfg)
     if not _infer_lock.acquire(blocking=False):
         return None
     try:

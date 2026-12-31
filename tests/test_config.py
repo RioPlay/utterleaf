@@ -86,6 +86,62 @@ def test_invalid_speech_end_config_fails_closed(tmp_path, monkeypatch):
     assert loaded.speech_end_pause_seconds == 1.2
 
 
+@pytest.mark.parametrize("content", [
+    'hotkey = "ctrl+win\n',  # truncated quote from a sync-tool partial write
+    "min_seconds = fast\n",  # unquoted bare word is a parse error, not a field
+])
+def test_corrupt_config_is_quarantined_and_defaults_used(
+    tmp_path, monkeypatch, content
+) -> None:
+    monkeypatch.setattr("utterleaf.config.config_path", lambda: tmp_path / "config.toml")
+    target = tmp_path / "config.toml"
+    target.write_text(content, encoding="utf-8")
+
+    cfg = load()
+
+    assert cfg.model == "small"
+    assert cfg.allow_network is False
+    assert not target.exists()
+    quarantined = [p for p in tmp_path.iterdir() if p.name.startswith("config.toml.corrupt-")]
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == content
+
+
+def test_non_utf8_config_is_quarantined_and_defaults_used(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("utterleaf.config.config_path", lambda: tmp_path / "config.toml")
+    (tmp_path / "config.toml").write_bytes(b"hotkey = \xff\xfe garbage")
+
+    cfg = load()
+
+    assert cfg.allow_network is False
+    assert any(p.name.startswith("config.toml.corrupt-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("line", [
+    'min_seconds = "fast"',
+    "min_seconds = -5",
+    "min_seconds = true",
+    "max_seconds = -0.5",
+    "min_seconds = nan",
+    "max_seconds = inf",
+])
+def test_invalid_numeric_config_fails_closed(tmp_path, monkeypatch, line) -> None:
+    monkeypatch.setattr("utterleaf.config.config_path", lambda: tmp_path / "config.toml")
+    (tmp_path / "config.toml").write_text(line + "\n", encoding="utf-8")
+
+    loaded = load()
+
+    assert loaded.min_seconds == 0.35
+    assert loaded.max_seconds == 0.0
+
+
+def test_valid_numeric_config_survives_load(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("utterleaf.config.config_path", lambda: tmp_path / "config.toml")
+    (tmp_path / "config.toml").write_text("min_seconds = 0.5\n", encoding="utf-8")
+
+    assert load().min_seconds == 0.5
+
+
 def test_first_run_does_not_enable_startup(tmp_path, monkeypatch) -> None:
     called = {"n": 0}
     monkeypatch.setattr("utterleaf.config.data_dir", lambda: tmp_path)

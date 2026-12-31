@@ -7,12 +7,18 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 
 from utterleaf.config import models_dir
 from utterleaf.offline import stay_offline
 
 log = logging.getLogger("utterleaf")
+
+# Plain model names only (``tiny.en``, ``large-v3``): no path separators, no
+# leading dot, bounded length. Hand-edited configs must never turn a model
+# identifier into a path outside the app-owned cache.
+_CT2_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def hub_cache() -> Path:
@@ -133,7 +139,14 @@ def ov_dir(repo: str) -> Path:
 
 
 def ct2_ready(path: Path) -> bool:
-    return (path / "model.bin").is_file() and (path / "config.json").is_file()
+    # Like onnx_ready: a 0-byte model.bin means an interrupted download and
+    # must not count as ready, or the failure surfaces at the first dictation.
+    bin_path = path / "model.bin"
+    cfg_path = path / "config.json"
+    return (
+        bin_path.is_file() and bin_path.stat().st_size > 0
+        and cfg_path.is_file() and cfg_path.stat().st_size > 0
+    )
 
 
 def ov_ready(path: Path) -> bool:
@@ -143,6 +156,12 @@ def ov_ready(path: Path) -> bool:
 
 
 def ensure_ct2(name: str, *, allow_network: bool) -> Path:
+    if not name or not _CT2_NAME.fullmatch(name):
+        # Static message: the identifier comes from a hand-editable config and
+        # is never echoed back. Mirrors ensure_onnx's whitelist discipline.
+        raise ValueError(
+            "Unsupported model identifier. Choose a model in Settings \u2192 Speech & privacy \u2192 Model & installation."
+        )
     dest = ct2_dir(name)
     if ct2_ready(dest):
         stay_offline()

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import json
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from utterleaf.host import default_hotkey
+
+log = logging.getLogger("utterleaf")
 
 
 def data_dir() -> Path:
@@ -139,7 +144,16 @@ def load() -> Config:
     path = config_path()
     if not path.exists():
         return Config()
-    raw = _parse_toml(path.read_text(encoding="utf-8"))
+    try:
+        raw = _parse_toml(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        # A malformed or non-UTF-8 file (sync-tool truncation, hand-edit typo)
+        # must not brick every launch. TOMLDecodeError and UnicodeDecodeError
+        # are both ValueError subclasses. Keep the file for the user and start
+        # from defaults; the next Settings save replaces it atomically.
+        log.warning("config.toml could not be parsed (%s); starting with defaults", type(exc).__name__)
+        _quarantine_corrupt_config(path)
+        return Config()
     known = {f.name for f in fields(Config)}
     values = {k: v for k, v in raw.items() if k in known}
     # These opt-ins can trigger network access, an automatic stop, or live insertion.
@@ -151,9 +165,28 @@ def load() -> Config:
     pause = values.get("speech_end_pause_seconds", 1.2)
     if (type(pause) not in {int, float} or not 0.5 <= float(pause) <= 3.0):
         values.pop("speech_end_pause_seconds", None)
+    for key in ("min_seconds", "max_seconds"):
+        if key not in values:
+            continue
+        value = values[key]
+        # Recording bounds: finite numbers only. bool is not a number here;
+        # NaN/inf fail isfinite; negative durations are rejected.
+        if type(value) not in {int, float} or not math.isfinite(float(value)) or value < 0:
+            values.pop(key, None)
     if "mode" in values and values["mode"] not in {"hold", "toggle", "hybrid"}:
         values.pop("mode", None)
     return Config(**values)
+
+
+def _quarantine_corrupt_config(path: Path) -> None:
+    """Move an unparseable config aside without deleting user data."""
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path.replace(path.with_name(f"{path.name}.corrupt-{stamp}"))
+    except OSError:
+        # Locked or unavailable: still start with defaults; the next save
+        # replaces the file atomically.
+        log.warning("Could not move the corrupt config aside; starting with defaults anyway")
 
 
 def save(cfg: Config) -> Path:

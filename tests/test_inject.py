@@ -23,6 +23,28 @@ def test_same_target_treats_empty_as_ok() -> None:
     assert same_target(0, 0) is True
 
 
+def test_foreground_id_uses_full_64_bit_handle(monkeypatch) -> None:
+    # HWND values above 2**31 exist; the default c_int restype would truncate
+    # them and could make the wrong-app paste guard compare two windows equal.
+    import ctypes
+    from types import SimpleNamespace
+
+    full_handle = 0x00007FF6DF000000
+
+    def get_foreground():
+        return full_handle
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        ctypes, "windll", SimpleNamespace(user32=SimpleNamespace(GetForegroundWindow=get_foreground)),
+        raising=False,
+    )
+
+    assert inject.foreground_id() == full_handle
+    assert get_foreground.restype is ctypes.c_void_p
+    assert get_foreground.argtypes == []
+
+
 def test_same_target_rejects_other_window() -> None:
     assert same_target(1, 2) is False
     assert same_target(5, 5) is True

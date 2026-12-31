@@ -48,7 +48,13 @@ def foreground_id() -> object:
         if sys.platform == "win32":
             import ctypes
 
-            return int(ctypes.windll.user32.GetForegroundWindow())
+            get_foreground = ctypes.windll.user32.GetForegroundWindow
+            # HWND is a 64-bit handle; the default c_int restype truncates
+            # values above 2**31, which can collide between windows and let a
+            # wrong-app paste through the target guard.
+            get_foreground.restype = ctypes.c_void_p
+            get_foreground.argtypes = []
+            return int(get_foreground() or 0)
     except Exception:
         pass
     return foreground_app()
@@ -393,7 +399,10 @@ def _windows_foreground() -> str:
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-    hwnd = user32.GetForegroundWindow()
+    get_foreground = user32.GetForegroundWindow
+    get_foreground.restype = ctypes.c_void_p
+    get_foreground.argtypes = []
+    hwnd = get_foreground() or 0
     length = user32.GetWindowTextLengthW(hwnd)
     buf = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buf, length + 1)
