@@ -414,15 +414,17 @@ class Recorder:
             self._chunks = []
             store, self._store = self._store, None
             self._tail_samples = 0
-        if store is not None:
-            store.close()
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                log.warning("Microphone stop failed; releasing the stream", exc_info=True)
-            finally:
-                stream.close()
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    log.warning("Microphone stop failed; releasing the stream", exc_info=True)
+                finally:
+                    stream.close()
 
     def seconds(self, audio: np.ndarray) -> float:
         return float(len(audio)) / SAMPLE_RATE
