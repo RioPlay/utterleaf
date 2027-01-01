@@ -25,6 +25,7 @@ from utterleaf.polish import dictionary_text, polish_local
 from utterleaf.save_presentation import save_failure
 from utterleaf.settings import SYSTEM_DEFAULT, FormValidationError, SettingsSaveError, apply_form, hotkey_presets
 from utterleaf.settings_controller import SettingsController, SettingsDraft
+from utterleaf.snippets import parse_snippets, snippets_text
 from utterleaf.startup import enabled as startup_enabled
 from utterleaf.ui_feedback import RecoveryFeedback, technical_details
 from utterleaf.vocabulary import append_vocabulary_entry
@@ -58,10 +59,12 @@ _SEARCH_ALIASES = {
     "speech_end_insert": "automatic insert review confirmation",
     "indicator": "tray floating indicator overlay pill feedback",
     "live_preview": "live preview draft words",
+    "live_typing": "live typing real time stream while speaking",
     "beep": "beep sound audio recording feedback",
     "start_at_login": "startup start login launch boot",
     "text_cleanup": "cleanup clean raw transcript verbatim",
     "names": "personal vocabulary dictionary names replacement spelling",
+    "snippets": "voice snippets shortcuts templates boilerplate expansion",
     "remove_fillers": "filler words um uh",
     "fix_corrections": "correction spoken undo",
     "model": "speech recognition model offline",
@@ -92,9 +95,14 @@ class SettingsWindow:
         self.model_download_cancel = threading.Event()
         self._reset_pending = False
         self._resetting_feedback = False
+        self._recording_hotkey = False
+        self._captured_mods: list[str] = []
+        self._hotkey_press_id = None
+        self._hotkey_release_id = None
         self.mic_stop = threading.Event()
         self.pages: dict[str, ttk.Frame] = {}
         self.nav: dict[str, ttk.Button] = {}
+        self._nav_icons = {}
         self.mascots = {}
         self.mascot_labels = {}
         self._mascot_heading_labels = set()
@@ -116,7 +124,7 @@ class SettingsWindow:
         self.search_status = tk.StringVar(root)
         self.search_detail = tk.StringVar(root)
         for key in ("hotkey", "mode", "model", "device", "language", "denoise", "microphone",
-                    "beep", "indicator", "live_preview", "remove_fillers", "fix_corrections",
+                    "beep", "indicator", "live_preview", "live_typing", "remove_fillers", "fix_corrections",
                     "restore_clipboard", "allow_network", "text_cleanup", "output_format",
                     "speech_end_enabled", "speech_end_pause_seconds", "speech_end_insert"):
             value = getattr(cfg, key)
@@ -158,10 +166,26 @@ class SettingsWindow:
         wordmark_label = tk.Label(sidebar, image=self.wordmark, bg=theme.SURFACE_LOW,
                                   takefocus=False)
         wordmark_label.pack(anchor="w", padx=16, pady=(20, 22))
+        _nav_icon_keys = {
+            "Dictation": "dictation",
+            "Vocabulary": "vocabulary",
+            "Voice commands": "commands",
+            "Engine": "engine",
+            "Help & diagnostics": "help",
+        }
         for name in ("Dictation", "Vocabulary", "Voice commands", "Engine", "Help & diagnostics"):
             label = {"Engine": "Speech & privacy", "Help & diagnostics": "Help"}.get(name, name)
-            button = PillNav(sidebar, text=label, style="Nav.TButton", padding=(12, 8),
-                                command=lambda n=name: self.show_page(n))
+            icon_photo = None
+            try:
+                icon_img = theme.nav_icon(_nav_icon_keys[name], size=16)
+                icon_photo = ImageTk.PhotoImage(icon_img, master=root)
+                self._nav_icons[name] = icon_photo
+            except Exception:
+                icon_photo = None
+            kwargs = {"image": icon_photo, "compound": "left"} if icon_photo is not None else {}
+            button = PillNav(sidebar, text=f"  {label}" if icon_photo is not None else label,
+                             style="Nav.TButton", padding=(12, 8),
+                             command=lambda n=name: self.show_page(n), **kwargs)
             button.pack(fill="x", padx=8, pady=3)
             self.nav[name] = button
         self.privacy_label = tk.Label(sidebar, text="Local dictation.\nNo account.", justify="left",
@@ -244,9 +268,11 @@ class SettingsWindow:
         self.refresh_model_status()
         self.names.bind("<<Modified>>", self._names_changed)
         self.names.edit_modified(False)
+        self.snippets.bind("<<Modified>>", self._snippets_changed)
+        self.snippets.edit_modified(False)
         root.bind("<Control-s>", lambda _e: self.save())
         root.bind("<Command-s>", lambda _e: self.save())
-        root.bind("<Escape>", lambda _e: self.close())
+        root.bind("<Escape>", self._on_escape)
         navigation_modifier = "Command" if sys.platform == "darwin" else "Alt"
         for index, name in enumerate(self.nav, start=1):
             root.bind(f"<{navigation_modifier}-Key-{index}>",
@@ -711,17 +737,28 @@ class SettingsWindow:
             [v for _, v in hotkey_presets() if v], editable=True,
         )
         mode_state = "disabled" if is_wayland() else "normal"
+        shortcut_actions = ttk.Frame(p)
+        shortcut_actions.pack(fill="x", pady=(2, 4))
+        self.record_hotkey_button = ttk.Button(
+            shortcut_actions, text="Record…", command=self._toggle_record_hotkey, state=mode_state,
+        )
+        self.record_hotkey_button.pack(side="left")
         self.hold_mode = SegmentedControl(
             p, text="Hold to talk", variable=self.vars["mode"],
             value="hold", state=mode_state,
         )
         self.hold_mode.pack(fill="x", pady=(6, 2))
+        self.hybrid_mode = SegmentedControl(
+            p, text="Hold or tap to lock", variable=self.vars["mode"],
+            value="hybrid", state=mode_state,
+        )
+        self.hybrid_mode.pack(fill="x", pady=2)
         self.toggle_mode = SegmentedControl(
             p, text="Press to start / stop", variable=self.vars["mode"],
             value="toggle", state=mode_state,
         )
         self.toggle_mode.pack(fill="x", pady=2)
-        self._register_search("mode", "Hold to talk / press to start or stop", self.hold_mode)
+        self._register_search("mode", "Hold to talk / tap to lock / toggle", self.hold_mode)
         if is_wayland():
             self.hotkey_box.configure(state="disabled")
             self._column_hint(p, "Set a desktop keyboard shortcut to the executable path followed by --toggle.")
@@ -746,7 +783,12 @@ class SettingsWindow:
         def arrange_columns(event):
             nonlocal column_state
             # Use the controls' requested width, not an assumed DPI percentage.
-            column_min = max(self.toggle_mode.winfo_reqwidth(), actions.winfo_reqwidth()) + 28
+            column_min = max(
+                self.toggle_mode.winfo_reqwidth(),
+                self.hybrid_mode.winfo_reqwidth(),
+                shortcut_actions.winfo_reqwidth(),
+                actions.winfo_reqwidth(),
+            ) + 28
             two_columns = event.width >= 2 * column_min + 14
             if two_columns == column_state:
                 return
@@ -806,6 +848,11 @@ class SettingsWindow:
                   style="Hint.TLabel", wraplength=510).pack(anchor="w", pady=(0, 4))
         self.preview_toggle = self._check(p, "Preview dictation while recording", "live_preview",
                                          "Optional draft words while you speak. Uses additional processing power.")
+        self.live_typing_toggle = self._check(
+            p, "Type words live while speaking (Windows)", "live_typing",
+            "Stream confirmed words directly into the focused app as you speak. Uses additional processing power; "
+            "spoken commands still run on release.",
+        )
         self._check(p, "Play start / stop sounds", "beep")
         self.feedback_reset_button = ttk.Button(
             p, text="Reset Recording feedback…", command=self.reset_recording_feedback)
@@ -840,6 +887,17 @@ class SettingsWindow:
         self.vocabulary_add_status = tk.StringVar(self.root, value="")
         ttk.Label(p, textvariable=self.vocabulary_add_status, style="Hint.TLabel",
                   wraplength=520).pack(anchor="w")
+        p = self._section(
+            page, "Voice snippets",
+            "Say “snippet <trigger>” to insert a saved expansion. "
+            "One per line: trigger = expansion (use \\n for new lines).",
+        )
+        self.snippets = self._text(p, 5)
+        self.fields["snippets"] = self.snippets
+        self._register_search("snippets", "Voice snippets", self.snippets,
+                              terms="snippets shortcuts templates boilerplate expand")
+        self._snippets_baseline = snippets_text()
+        self.snippets.insert("1.0", self._snippets_baseline)
         p = self._section(page, "Text cleanup")
         self._check(p, "Remove filler words", "remove_fillers", "Clean up “um” and “uh” automatically.")
         self._check(p, "Follow spoken corrections", "fix_corrections", "Recognize corrections such as “no wait” and “I mean”.")
@@ -885,6 +943,9 @@ class SettingsWindow:
             ("“Make it more professional”", "Expand slang and contractions with local text rules."),
             ("“Make a bulleted list …”", "Separate items with “bullet point” and “next bullet point”, or use “first”, “second”, and “third”. Say “end list” to return to prose. You can also ask for a numbered list."),
             ("“Comma” / “question mark”", "Add punctuation as you speak."),
+            ("“Correct [old] to [new]”", "Replace the last occurrence of a word or phrase in your previous dictation when the field can be verified."),
+            ("“Camel / snake / kebab case …”", "Format the following words as camelCase, snake_case, or kebab-case in code editors."),
+            ("“Snippet [trigger]”", "Insert a saved voice snippet defined under Vocabulary → Voice snippets."),
         ):
             self._section(p, title, description)
         self._section(p, "“Scratch that, [replacement]”", "Replace the previous dictated entry with your new words. Pauses inside “scratch, that” are accepted.")
@@ -969,9 +1030,13 @@ class SettingsWindow:
 
     def _selected_model(self):
         from dataclasses import replace
+        from utterleaf import models as _models
         from utterleaf.model_setup import model_name
         cfg = replace(self.cfg, model=self.vars["model"].get(), language=self.vars["language"].get())
-        return model_name(cfg), "openvino" if self.vars["device"].get() == "npu" else "ctranslate2"
+        name = model_name(cfg)
+        if _models.is_onnx_model(name):
+            return name, "onnx"
+        return name, "openvino" if self.vars["device"].get() == "npu" else "ctranslate2"
 
     def _inventory_selection_reason(self, entry):
         """Never change language or hardware implicitly to match a local row."""
@@ -984,7 +1049,7 @@ class SettingsWindow:
             return "Choose a listed Processing device first."
         if entry.backend == "openvino" and device != "npu":
             return "Choose NPU under Processing device to use this installation."
-        if entry.backend == "ctranslate2" and device == "npu":
+        if entry.backend in {"ctranslate2", "onnx"} and device == "npu":
             return "Choose CPU, NVIDIA GPU or Automatic under Processing device to use this installation."
         if not language.strip() or language != language.strip():
             return "Enter a Language without leading or trailing spaces first."
@@ -1072,7 +1137,7 @@ class SettingsWindow:
         if inspect_model(name, backend).state not in {"missing", "incomplete"}:
             self.refresh_model_status()
             return
-        engine = "NPU / OpenVINO" if backend == "openvino" else "CPU / NVIDIA"
+        engine = "ONNX (CPU)" if backend == "onnx" else "NPU / OpenVINO" if backend == "openvino" else "CPU / NVIDIA"
         display = model_display_name(name)
         # Reserve before the native modal dialog, whose nested event loop can
         # deliver another invocation or close Settings before returning.
@@ -1366,7 +1431,11 @@ class SettingsWindow:
         self.canvas.yview_moveto(max(0, min(scrollable, target)) / region_height)
 
     def _snapshot(self):
-        return {**{key: var.get() for key, var in self.vars.items()}, "names": self.names.get("1.0", "end-1c")}
+        return {
+            **{key: var.get() for key, var in self.vars.items()},
+            "names": self.names.get("1.0", "end-1c"),
+            "snippets": self.snippets.get("1.0", "end-1c"),
+        }
 
     def restore_defaults(self):
         if self.saving:
@@ -1376,7 +1445,7 @@ class SettingsWindow:
             "Restore app defaults, including advanced settings?\n\n"
             "This selects the system microphone, automatic hardware, English, and the Small English-only model pack; "
             "and turns off start at login and the floating indicator.\n\n"
-            "Your download and clipboard preferences are kept, along with vocabulary and models. "
+            "Your download and clipboard preferences are kept, along with vocabulary, snippets, and models. "
             "Nothing changes on disk until you choose Save changes.",
             parent=self.root,
         ):
@@ -1423,7 +1492,7 @@ class SettingsWindow:
             return
         before = self._snapshot()
         defaults = Config()
-        for key in ("indicator", "live_preview", "beep"):
+        for key in ("indicator", "live_preview", "live_typing", "beep"):
             self.vars[key].set(getattr(defaults, key))
         self._dirty()
         if focus is self.preview_toggle and self.preview_toggle.instate(["disabled"]):
@@ -1441,7 +1510,8 @@ class SettingsWindow:
             self.save_button.configure(state="normal" if dirty else "disabled")
             self._clear_save_details()
             self.status.set("Unsaved changes" if dirty else "All changes saved · Dictation stays on this device")
-        verb = "Hold" if self.vars["mode"].get() == "hold" else "Press"
+        mode = self.vars["mode"].get()
+        verb = "Hold or tap" if mode == "hybrid" else "Hold" if mode == "hold" else "Press"
         self.shortcut_hint.set(
             "Use your desktop shortcut to start / stop"
             if is_wayland()
@@ -1449,13 +1519,22 @@ class SettingsWindow:
         )
         self.shortcut_steps.set(
             "Click a text field. Press your shortcut, wait for Listening, then speak. Press again to paste."
-            if is_wayland() or self.vars["mode"].get() == "toggle"
-            else "Click a text field. Hold until Listening, speak, then release to paste."
+            if is_wayland() or mode == "toggle"
+            else (
+                "Click a text field. Hold to talk and release to finish, or tap briefly to lock hands-free (press again to stop)."
+                if mode == "hybrid"
+                else "Click a text field. Hold until Listening, speak, then release to paste."
+            )
         )
         self.limit_hint.set(
             ("Desktop shortcut toggles recording; global Esc is unavailable. " if is_wayland() else "Esc cancels a take. ")
             + "No recording countdown. Temporary local audio is removed after processing or cancellation."
         )
+
+    def _snippets_changed(self, _event):
+        if self.snippets.edit_modified():
+            self.snippets.edit_modified(False)
+            self._dirty()
 
     def _names_changed(self, _event):
         if self.names.edit_modified():
@@ -1663,7 +1742,13 @@ class SettingsWindow:
                 if spoken.strip() and written.strip():
                     pairs.append((spoken.strip(), written.strip()))
         pairs.sort(key=lambda item: len(item[0]), reverse=True)
+        try:
+            snippet_map = parse_snippets(self.snippets.get("1.0", "end-1c"))
+        except ValueError as exc:
+            self.preview_result.set(str(exc))
+            return
         result = polish_local(self.sample.get("1.0", "end-1c"), vocab=pairs,
+                              snippets=snippet_map,
                               remove_fillers=self.vars["remove_fillers"].get(),
                               fix_corrections=self.vars["fix_corrections"].get(),
                               text_cleanup=self.vars["text_cleanup"].get(),
@@ -1819,8 +1904,11 @@ class SettingsWindow:
         self.status.set("Saving changes…")
         def commit():
             from utterleaf import ipc
+            payload = dict(snapshot)
+            if payload.get("snippets") == self._snippets_baseline:
+                payload["snippets"] = None
             return SettingsController(load, apply_form, ipc.send).commit(
-                SettingsDraft.from_mapping(snapshot),
+                SettingsDraft.from_mapping(payload),
                 reset_defaults=reset_pending,
             )
         def done(result, *, started=True):
@@ -1844,6 +1932,7 @@ class SettingsWindow:
                 return
             self.cfg, reply = result.config, result.reply
             self._reset_pending = False
+            self._snippets_baseline = snapshot["snippets"]
             self.baseline = snapshot
             self._dirty()
             if reload_error is not None:
@@ -1866,7 +1955,7 @@ class SettingsWindow:
             done(exc, started=False)
 
     def _show_invalid_field(self, error):
-        page = ("Vocabulary" if error.field in {"names"} else "Dictation"
+        page = ("Vocabulary" if error.field in {"names", "snippets"} else "Dictation"
                 if error.field in {"hotkey", "mode", "speech_end_enabled",
                                    "speech_end_pause_seconds", "speech_end_insert",
                                    "output_format"} else "Engine")
@@ -1890,9 +1979,134 @@ class SettingsWindow:
             from types import SimpleNamespace
             self._reveal_focus(SimpleNamespace(widget=field))
 
+    def _on_escape(self, _event=None):
+        if self._recording_hotkey:
+            self._stop_record_hotkey()
+            return "break"
+        self.close()
+
+    def _toggle_record_hotkey(self):
+        if self.closed:
+            return
+        if self._recording_hotkey:
+            self._stop_record_hotkey()
+            return
+        self._recording_hotkey = True
+        self._captured_mods = []
+        self.record_hotkey_button.configure(text="Press keys…")
+        self.status.set("Press your desired shortcut now (Esc to cancel)")
+        self._hotkey_press_id = self.root.bind("<KeyPress>", self._on_hotkey_press, add="+")
+        self._hotkey_release_id = self.root.bind("<KeyRelease>", self._on_hotkey_release, add="+")
+
+    def _stop_record_hotkey(self):
+        if not self._recording_hotkey:
+            return
+        self._recording_hotkey = False
+        self._captured_mods = []
+        if self._hotkey_press_id is not None:
+            try:
+                self.root.unbind("<KeyPress>", self._hotkey_press_id)
+            except tk.TclError:
+                pass
+            self._hotkey_press_id = None
+        if self._hotkey_release_id is not None:
+            try:
+                self.root.unbind("<KeyRelease>", self._hotkey_release_id)
+            except tk.TclError:
+                pass
+            self._hotkey_release_id = None
+        if hasattr(self, "record_hotkey_button"):
+            self.record_hotkey_button.configure(text="Record…")
+        self._dirty()
+
+    @staticmethod
+    def _tk_keysym_to_hotkey_part(keysym: str) -> tuple[str | None, bool]:
+        """Map a Tk keysym to (hotkey_token, is_modifier)."""
+        k = (keysym or "").lower()
+        mod_map = {
+            "control_l": "ctrl",
+            "control_r": "right ctrl",
+            "alt_l": "alt",
+            "alt_r": "right alt",
+            "shift_l": "shift",
+            "shift_r": "right shift",
+            "win_l": "win",
+            "win_r": "win",
+            "super_l": "win",
+            "super_r": "win",
+            "meta_l": "cmd",
+            "meta_r": "cmd",
+        }
+        if k in mod_map:
+            return mod_map[k], True
+        special = {
+            "space": "space",
+            "return": "enter",
+            "tab": "tab",
+            "backspace": "backspace",
+            "caps_lock": "caps lock",
+            "insert": "insert",
+            "delete": "delete",
+            "home": "home",
+            "end": "end",
+            "prior": "page up",
+            "next": "page down",
+            "grave": "`",
+            "minus": "-",
+            "equal": "=",
+            "bracketleft": "[",
+            "bracketright": "]",
+            "semicolon": ";",
+            "apostrophe": "'",
+            "comma": ",",
+            "period": ".",
+            "slash": "/",
+            "backslash": "\\",
+        }
+        if k in special:
+            return special[k], False
+        if k.startswith("f") and k[1:].isdigit() and 1 <= int(k[1:]) <= 24:
+            return k, False
+        if len(k) == 1 and k.isalnum():
+            return k, False
+        return None, False
+
+    def _on_hotkey_press(self, event):
+        if not self._recording_hotkey:
+            return
+        if (event.keysym or "").lower() == "escape":
+            self._stop_record_hotkey()
+            return "break"
+        token, is_mod = self._tk_keysym_to_hotkey_part(event.keysym)
+        if not token:
+            return "break"
+        if is_mod:
+            if token not in self._captured_mods:
+                self._captured_mods.append(token)
+            return "break"
+        mods = [m.replace("right ", "") for m in self._captured_mods]
+        parts = list(dict.fromkeys([*mods, token]))
+        combo = "+".join(parts)
+        self.vars["hotkey"].set(combo)
+        self._stop_record_hotkey()
+        return "break"
+
+    def _on_hotkey_release(self, _event):
+        if not self._recording_hotkey or not self._captured_mods:
+            return
+        if len(self._captured_mods) == 1:
+            combo = self._captured_mods[0]
+        else:
+            mods = [m.replace("right ", "") for m in self._captured_mods]
+            combo = "+".join(dict.fromkeys(mods))
+        self.vars["hotkey"].set(combo)
+        self._stop_record_hotkey()
+        return "break"
+
     def close(self):
         if self.closed:
             return
+        self._stop_record_hotkey()
         if self.saving:
             self.status.set("Finishing your save…")
             return

@@ -1,0 +1,28 @@
+[package]
+name = "utterleaf-rs"
+version = "0.5.0"
+edition = "2024"
+description = "Zero-dependency native Rust desktop dictation powered by local Parakeet ONNX."
+license = "Apache-2.0"
+
+[lib]
+name = "utterleaf_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "utterleaf-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "utterleaf-rs-cli"
+path = "src/cli.rs"
+
+[dependencies]
+# Zero external Cargo dependencies: pure Rust std + Win32 C ABI + dynamic onnxruntime.dll C API.
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

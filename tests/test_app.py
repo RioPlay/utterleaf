@@ -929,3 +929,121 @@ def test_reload_honors_indicator_on(monkeypatch) -> None:
     app.reload_config()
     assert app.indicator.enabled is True
     assert app.indicator.started == 1
+
+
+def test_set_icon_survives_win32_handle_race_and_skips_same_color(monkeypatch) -> None:
+    app = _app(monkeypatch)
+    sets: list[str] = []
+
+    class FlakyIcon:
+        title = ""
+
+        @property
+        def icon(self):
+            return None
+
+        @icon.setter
+        def icon(self, value) -> None:
+            sets.append(value)
+            if len(sets) == 1:
+                raise OSError("Invalid cursor handle")
+
+    app.icon = FlakyIcon()
+    monkeypatch.setattr("utterleaf.app.leaf_image", lambda state: state)
+
+    # First call hits simulated WinError 1402; must not raise.
+    app._set_icon("recording", "Listening")
+    assert sets == ["recording"]
+    # Second call succeeds and caches the icon color.
+    app._set_icon("recording", "Listening")
+    assert sets == ["recording", "recording"]
+    # Third call with same color updates title without churning the Win32 icon handle.
+    app._set_icon("recording", "Still listening")
+    assert sets == ["recording", "recording"]
+    assert "Still listening" in app.icon.title
+
+
+def test_live_typed_full_take_fallback_reconciles_instead_of_double_pasting(monkeypatch) -> None:
+    from utterleaf.streaming import StreamCommitter
+
+    app = _app(monkeypatch)
+    typed_calls: list[str] = []
+    paste_calls: list[str] = []
+    monkeypatch.setattr("utterleaf.app.foreground_app", lambda: "t3-code.exe T3 Code")
+    monkeypatch.setattr("utterleaf.app.transcribe", lambda *_a, **_k: "We need to get this distributed and up to snuff.")
+    monkeypatch.setattr("utterleaf.app.type_text", lambda text, **_k: (typed_calls.append(text), "typed")[1])
+    monkeypatch.setattr("utterleaf.app.paste", lambda text, **_k: (paste_calls.append(text), "pasted")[1])
+
+    committer = StreamCommitter()
+    committer.committed_words = ["We", "need", "to", "get", "this", "distributed", "and"]
+    committer.fell_behind = True
+    app.state = "busy"
+    app._cut_id = 1
+    app._stream_committer = committer
+    app._live_typed_text = "We need to get this distributed and"
+    app._live_target = 123
+    app.recorder = FakeRecorder(seconds=1.0)
+
+    # Simulate _cut_recording falling back (committer.fell_behind=True => stream_tail_audio=None)
+    # while live_typed is non-empty: must pass _StreamTailTake to _finish, never double-paste!
+    started = []
+    with monkeypatch.context() as m:
+        m.setattr(
+            "utterleaf.app.threading.Thread",
+            lambda target, args=(), daemon=True: SimpleNamespace(start=lambda: started.append((target, args))),
+        )
+        app._cut_recording(123, follow_on=False, cut_id=1)
+    assert len(started) == 1
+    fn, args = started[0]
+    fn(*args)
+    assert paste_calls == []
+    assert typed_calls == [" up to snuff."]
+
+
+def test_tray_quick_toggles_live_typing_and_mode_preserve_other_settings(monkeypatch) -> None:
+    app = _app(monkeypatch)
+    saved: list[Config] = []
+    monkeypatch.setattr("utterleaf.config.load", lambda: Config(model="parakeet-v2", mode="hold", live_typing=False))
+    monkeypatch.setattr("utterleaf.config.save", saved.append)
+    app.icon = SimpleNamespace(update_menu=lambda: None)
+
+    app.toggle_live_typing()
+    assert app.cfg.live_typing is True
+    assert saved[-1].live_typing is True
+    assert saved[-1].model == "parakeet-v2"
+
+    app.set_mode("hybrid")
+    assert app.cfg.mode == "hybrid"
+    assert saved[-1].mode == "hybrid"
+    assert saved[-1].model == "parakeet-v2"
+
+
+def test_live_typed_take_captures_edit_receipt_for_followup_scratch_that(monkeypatch) -> None:
+    from utterleaf.streaming import StreamCommitter
+
+    app = _app(monkeypatch)
+    captured: list[tuple] = []
+    replaced: list[tuple] = []
+    before_snap = object()
+    receipt = object()
+
+    monkeypatch.setattr("utterleaf.app.foreground_app", lambda: "t3-code.exe T3 Code")
+    monkeypatch.setattr("utterleaf.app.foreground_id", lambda: 42)
+    monkeypatch.setattr("utterleaf.app.transcribe", lambda *_a, **_k: "Hello world.")
+    monkeypatch.setattr("utterleaf.app.type_text", lambda text, **_k: "typed")
+    monkeypatch.setattr("utterleaf.app.edit_target.capture", lambda before, delivered: (captured.append((before, delivered)), receipt)[1])
+    monkeypatch.setattr("utterleaf.app.edit_target.replace", lambda rec, new: (replaced.append((rec, new)), ("replaced", None))[1])
+
+    committer = StreamCommitter()
+    committer.committed_words = ["Hello"]
+    from utterleaf.app import _StreamTailTake
+
+    app._finish(np.ones(16000, dtype=np.float32) * 0.2, _StreamTailTake(42, committer, live_typed="Hello", before_field=before_snap))
+    assert captured == [(before_snap, "Hello world.")]
+    assert app._edit_receipt is receipt
+
+    # Next take says "Scratch that" -> uses captured receipt to delete the live-typed take!
+    monkeypatch.setattr("utterleaf.app.transcribe", lambda *_a, **_k: "Scratch that.")
+    app._finish(np.ones(16000, dtype=np.float32) * 0.2, 42)
+    assert replaced == [(receipt, None)]
+    assert app.last_text == ""

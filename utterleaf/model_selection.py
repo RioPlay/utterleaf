@@ -6,9 +6,9 @@ from __future__ import annotations
 MULTILINGUAL_BASES = ("tiny", "base", "small", "medium")
 MULTILINGUAL_SUFFIX = ".multilingual"
 ENGLISH_ONLY_MODELS = frozenset({
-    "tiny.en", "base.en", "small.en", "medium.en", "distil-small.en",
+    "tiny.en", "base.en", "small.en", "medium.en", "distil-small.en", "parakeet-v2",
 })
-MULTILINGUAL_MODELS = frozenset({*MULTILINGUAL_BASES, "large-v3"})
+MULTILINGUAL_MODELS = frozenset({*MULTILINGUAL_BASES, "large-v3", "parakeet-v3"})
 
 
 def explicit_model_selection(model: str, language: str) -> str:

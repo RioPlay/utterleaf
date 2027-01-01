@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from utterleaf.config import atomic_write_text, dictionary_path
+from utterleaf.snippets import match_snippet
 
 
 FILLERS = (
@@ -31,8 +32,23 @@ SPOKEN_PUNCT = (
 )
 
 HALLUCINATION_TAIL = re.compile(
-    r"(?<=[.!?])\s*(?:thank you(?: for watching)?|thanks(?: for watching)?|"
-    r"please subscribe|subscribe)\.?\s*$",
+    r"(?:(?<=[.!?])|,)\s*(?:(?:"
+    r"thank you(?: so much)?(?: for watching| for listening)?|"
+    r"thanks(?: so much)?(?: for watching| for listening)?|"
+    r"see you (?:in the )?next (?:time|video|one)|"
+    r"please subscribe|like and subscribe|subscribe|"
+    r"bye[\s-]*bye"
+    r")[.!?\s,]*)+$",
+    re.IGNORECASE,
+)
+HALLUCINATION_STANDALONE = re.compile(
+    r"^\s*(?:(?:"
+    r"thank you(?: so much)? for (?:watching|listening)|"
+    r"thanks(?: so much)? for (?:watching|listening)|"
+    r"see you (?:in the )?next (?:time|video|one)|"
+    r"please subscribe|like and subscribe|subtitles by [^\n]+|"
+    r"bye[\s-]*bye"
+    r")[.!?\s,]*)+$",
     re.IGNORECASE,
 )
 
@@ -244,10 +260,74 @@ DICTATION_FIXES = (
 )
 
 QUESTION_START = re.compile(
-    r"^(what|what's|whats|who|who's|where|when|why|how|is|are|am|do|does|did|"
-    r"can|could|would|should|will|won't|have|has|had)\b",
+    r"^(what|what's|whats|who|who's|where|where's|wheres|when|when's|why|why's|how|how's|"
+    r"is|isn't|are|aren't|am|was|wasn't|were|weren't|do|don't|does|doesn't|did|didn't|"
+    r"can|can't|could|couldn't|would|wouldn't|should|shouldn't|will|won't|have|haven't|has|hasn't|had|hadn't)\b",
     re.IGNORECASE,
 )
+
+_QUESTION_LEAD_IN = re.compile(
+    r"^(?:(?:by the way|quick question|real quick|just curious|wait a second|hold on|"
+    r"so|wait|hey|well|okay|ok|actually|also|and|but|or|anyway|anyways|honestly|"
+    r"seriously|like|then|now)\b[\s,:-]*)+",
+    re.IGNORECASE,
+)
+_QUESTION_TAG_END = re.compile(
+    r"(?:,\s*(?:right|correct|huh|isn't it|aren't they|aren't we|aren't you|wasn't it|"
+    r"weren't they|don't you(?: think)?|doesn't it|didn't it|didn't you|can't we|can't you|"
+    r"couldn't we|shouldn't we|shouldn't it|wouldn't it|wouldn't you|won't it|is it|are they|"
+    r"do you think|does that make sense|make sense|what do you think|how about you|what about you)"
+    r"|\bor what)$",
+    re.IGNORECASE,
+)
+_QUESTION_WH_AUX = re.compile(
+    r"^(?:(?:what's|whats|who's|whos|where's|wheres|when's|whens|why's|whys|how's|hows)\b(?!\s+more\b)"
+    r"|(?:what|who|whom|whose|which|where|when|why|how)\s+"
+    r"(?:is|are|am|was|were|do|does|did|don't|doesn't|didn't|can|can't|could|couldn't|"
+    r"would|wouldn't|should|shouldn't|will|won't|shall|have|has|had|haven't|hasn't|hadn't|"
+    r"about|if|else|next|kind|type|sort|time|version|model|the)\b"
+    r"|(?:what|which|whose)\s+(?!a\b|an\b)(?:[\w'-]+\s+){1,3}"
+    r"(?:is|isn't|are|aren't|was|wasn't|were|weren't|do|don't|does|doesn't|did|didn't|"
+    r"can|can't|could|couldn't|would|wouldn't|should|shouldn't|will|won't|have|haven't|has|hasn't|had|hadn't)\b"
+    r"|how\s+(?:many|much|long|far|often|fast|slow|big|small|old|soon|close|come)\b"
+    r"|why\s+(?:not|though|so|this|that|me|him|her|them|us)\b"
+    r"|who\s+(?:else|knows|cares|made|wrote|built|sent|called|asked|wants|needs)\b"
+    r"|(?:what|who|where|when|why|how|which one|what else|what now|how so|why not)$)",
+    re.IGNORECASE,
+)
+_QUESTION_STRICT_AUX = re.compile(
+    r"^(?:(?:is|isn't|are|aren't|am|was|wasn't|were|weren't|does|doesn't|did|didn't|"
+    r"can|can't|could|couldn't|would|wouldn't|should|shouldn't|has|hasn't)\s+"
+    r"(?:i|you|we|they|he|she|it|this|that|these|those|there|anyone|anybody|someone|"
+    r"somebody|everyone|everybody|anything|something|nothing|the|a|an|my|your|our|their|his|her)\b"
+    r"|(?:do|don't|will|won't|have|haven't|had|hadn't)\s+"
+    r"(?:i|you|we|they|he|she|it|this|that|these|those|there|anyone|anybody|someone|"
+    r"somebody|anything|something)\b)",
+    re.IGNORECASE,
+)
+_QUESTION_CLEFT_GUARD = re.compile(
+    r"^(?:what|where|when)\s+(?:i|we|you|he|she|they)\b",
+    re.IGNORECASE,
+)
+
+
+def looks_like_question(sentence: str) -> bool:
+    """Return True when a single English sentence has clear interrogative syntax."""
+    s = (sentence or "").strip().rstrip(".!?:\"'()[] ").strip()
+    if not s:
+        return False
+    if _QUESTION_TAG_END.search(s):
+        return True
+    body = _QUESTION_LEAD_IN.sub("", s).strip()
+    if not body:
+        return False
+    if _QUESTION_CLEFT_GUARD.match(body):
+        return False
+    if _QUESTION_WH_AUX.match(body):
+        return True
+    if _QUESTION_STRICT_AUX.match(body):
+        return True
+    return False
 
 # Spoken expansions for acronyms that have a word pronunciation. Applied after
 # letter runs are merged. The names dictionary is the user's permanent home for
@@ -391,6 +471,8 @@ def stitch_to_previous(previous: str, incoming: str) -> str:
 
 
 def _strip_hallucinations(text: str) -> str:
+    if HALLUCINATION_STANDALONE.match(text):
+        return ""
     cleaned = HALLUCINATION_TAIL.sub("", text).strip(" \t")
     return cleaned if cleaned.strip() else text
 
@@ -464,9 +546,75 @@ def _apply_corrections(text: str) -> str:
 
 
 def _apply_vocabulary(text: str, vocab: list[tuple[str, str]]) -> str:
-    for spoken, written in vocab:
-        text = re.sub(rf"\b{re.escape(spoken)}\b", written, text, flags=re.IGNORECASE)
-    return text
+    if not vocab:
+        return text
+    lookup = {spoken.casefold(): written for spoken, written in vocab if spoken}
+    if not lookup:
+        return text
+    ordered = sorted(lookup, key=len, reverse=True)
+    pattern = re.compile(
+        r"\b(?:" + "|".join(re.escape(term) for term in ordered) + r")\b",
+        flags=re.IGNORECASE,
+    )
+    return pattern.sub(lambda m: lookup[m.group(0).casefold()], text)
+
+
+_CASING_WHOLE_TAKE = re.compile(
+    r"^(?P<style>camel|pascal|snake|kebab|screaming\s+snake)\s+case[:,\s]+(?P<words>[A-Za-z0-9]+(?:[ \t]+[A-Za-z0-9]+){1,7})\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CASING_STOPWORDS = frozenset({"for", "in", "of", "on", "to", "with", "from", "is", "are", "was", "were", "and", "or"})
+
+
+def _match_casing_command(text: str) -> str | None:
+    match = _CASING_WHOLE_TAKE.match(text.strip())
+    if match is None:
+        return None
+    parts = match.group("words").split()
+    if len(parts) < 2 or parts[0].lower() in _CASING_STOPWORDS:
+        return None
+    style = " ".join(match.group("style").lower().split())
+    if style == "camel":
+        return parts[0].lower() + "".join(p.capitalize() for p in parts[1:])
+    if style == "pascal":
+        return "".join(p.capitalize() for p in parts)
+    if style == "snake":
+        return "_".join(p.lower() for p in parts)
+    if style == "screaming snake":
+        return "_".join(p.upper() for p in parts)
+    if style == "kebab":
+        return "-".join(p.lower() for p in parts)
+    return None
+
+
+_INLINE_CORRECT = re.compile(
+    r"(?P<sep>(?:[,.;:!?]\s*|\s+))correct\s+(?P<old>.+?)\s+to\s+(?P<new>.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CORRECT_INTENT = re.compile(
+    r"\b(?:to|need to|want to|going to|trying to|should|must|will|can|please)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _apply_inline_correct(text: str) -> str:
+    match = _INLINE_CORRECT.search(text)
+    if match is None:
+        return text
+    prefix = text[: match.start()].rstrip()
+    if not prefix or _command_reference_at(text, match.start(0) + len(match.group("sep"))):
+        return text
+    if _CORRECT_INTENT.search(prefix):
+        return text
+    old = match.group("old").strip(" ,.;:!?\"'")
+    new = match.group("new").strip(" ,.;:!?\"'")
+    if not old or not new:
+        return text
+    hits = list(re.finditer(rf"\b{re.escape(old)}\b", prefix, flags=re.IGNORECASE))
+    if not hits:
+        return text
+    last = hits[-1]
+    return prefix[: last.start()] + new + prefix[last.end() :]
 
 
 def _split_command(text: str) -> tuple[str, str | None]:
@@ -670,25 +818,31 @@ def _sentence_case(text: str, code_mode: bool) -> str:
     pieces = re.split(r"([.!?]\s+|\n+)", text)
     out: list[str] = []
     capitalize_next = True
-    for piece in pieces:
+    for idx, piece in enumerate(pieces):
         if not piece:
             continue
         if re.fullmatch(r"[.!?]\s+|\n+", piece):
+            if piece.startswith(".") and out and looks_like_question(out[-1]):
+                piece = "?" + piece[1:]
             out.append(piece)
             capitalize_next = True
             continue
         if capitalize_next:
-            out.append(piece[:1].upper() + piece[1:])
+            piece = piece[:1].upper() + piece[1:]
             capitalize_next = False
-        else:
-            out.append(piece)
-    result = "".join(out)
-    if result and result[-1] not in ".!?:\n":
-        if QUESTION_START.match(result):
-            result += "?"
-        elif len(result.split()) >= 2:
-            result += "."
-    return result
+        # Final sentence piece: convert a model-emitted trailing '.' on a clear
+        # spoken question into '?', or add terminal punctuation when missing.
+        is_last = idx == len(pieces) - 1 or all(not p for p in pieces[idx + 1 :])
+        if is_last:
+            if piece.endswith(".") and not piece.endswith("...") and looks_like_question(piece):
+                piece = piece[:-1] + "?"
+            elif piece[-1] not in ".!?:\n":
+                if looks_like_question(piece):
+                    piece += "?"
+                elif len(piece.split()) >= 2:
+                    piece += "."
+        out.append(piece)
+    return "".join(out)
 
 
 def _shorter(text: str) -> str:
@@ -765,6 +919,7 @@ def polish_local(
     fix_corrections: bool = True,
     text_cleanup: bool = True,
     output_format: str = "prose",
+    snippets: dict[str, str] | None = None,
 ) -> PolishResult:
     if not text_cleanup:
         return PolishResult(raw or "")
@@ -773,6 +928,13 @@ def polish_local(
     text = (raw or "").strip()
     if not text:
         return PolishResult("")
+
+    expanded = match_snippet(text, snippets)
+    if expanded is not None:
+        return PolishResult(expanded, command="snippet")
+    cased = _match_casing_command(text)
+    if cased is not None:
+        return PolishResult(cased, command="casing")
 
     style = infer_style(app_name)
     heading = HEADING_REQUEST.match(text) if output_format == "markdown" and style != "code" else None
@@ -826,6 +988,7 @@ def polish_local(
         body = _remove_fillers(body)
     if fix_corrections and style != "code":
         body = _apply_corrections(body)
+        body = _apply_inline_correct(body)
     body = _spoken_punct(body)
     # Pronouns before letter runs: "a p i" still merges (run is case-insensitive)
     # and this keeps a dictated "dash i" flag from being uppercased afterwards.
@@ -839,20 +1002,21 @@ def polish_local(
     if command == "discard":
         return PolishResult("", command=command, discarded=True)
 
-    style = infer_style(app_name)
     if style == "code":
         # A spoken single dash before a full word joins a compound name;
         # double dash starts a long option, and single-letter runs form flags.
         body = re.sub(r"\b(?:dash|minus)\s+(?:dash|minus)\b", "--", body, flags=re.IGNORECASE)
         body = re.sub(r"(?<=\w)\s+(?:dash|minus)\s+(?=\w{2})", "-", body, flags=re.IGNORECASE)
-        # Shell/editor dictation, minimal: symbol words become symbols; path
-        # pieces (dot, slash, underscore) bind on both sides; other operators
-        # attach to what follows. No command grammar — shells tolerate the rest.
+        # Bind spoken "dot" tightly (e.g. "foo dot py" -> "foo.py") without
+        # gluing normal sentence-ending periods ("Done. Next" stays separated).
+        body = re.sub(r"\s*\bdot\b\s*", ".", body, flags=re.IGNORECASE)
         for word, symbol in _SPOKEN_SYMBOLS.items():
+            if word == "dot":
+                continue
             body = re.sub(rf"\b{word}\b", symbol, body, flags=re.IGNORECASE)
         # Resolve double-dashes at the word level BEFORE any attach-right logic.
         body = re.sub(r"(-)\s+(-)", r"\1\2", body)
-        for symbol in {".", "/", "_"}:
+        for symbol in {"/", "_"}:
             pattern = re.escape(symbol)
             body = re.sub(rf"\s*{pattern}\s*", symbol, body)
         body = re.sub(r"(-+)\s+", r"\1", body)
@@ -894,6 +1058,7 @@ def polish(
     fix_corrections: bool = True,
     text_cleanup: bool = True,
     output_format: str = "prose",
+    snippets: dict[str, str] | None = None,
 ) -> PolishResult:
     return polish_local(
         raw,
@@ -903,4 +1068,5 @@ def polish(
         fix_corrections=fix_corrections,
         text_cleanup=text_cleanup,
         output_format=output_format,
+        snippets=snippets,
     )

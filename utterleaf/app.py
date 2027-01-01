@@ -26,14 +26,21 @@ from utterleaf.capture_store import CaptureStore, CaptureStorageError
 from utterleaf.audio_batching import audio_windows
 from utterleaf.transcript import TranscriptionCancelled
 from utterleaf.config import Config, config_path, dictionary_path, log_path
+from utterleaf.snippets import ensure_snippets_file, load_snippets
 from utterleaf.hotkey import HotkeyWatcher, parse_hotkey
 from utterleaf.indicator import Indicator
-from utterleaf.inject import copy_text, foreground_app, foreground_id, paste
-from utterleaf.polish import polish, infer_style
+from utterleaf.inject import copy_text, foreground_app, foreground_id, paste, type_text
+from utterleaf.polish import polish, infer_style, load_vocabulary
+from utterleaf.streaming import (
+    StreamCommitter,
+    format_live_chunk,
+    looks_like_command_start,
+    reconcile_live_tail,
+)
 from utterleaf.dictation_spacing import prepare_delivery
 from utterleaf.recovery import RecentDictation
 from utterleaf.hardware import describe, ov_model_id, pick, probe
-from utterleaf.models import ct2_dir, ct2_ready, ov_dir, ov_ready, status_lines
+from utterleaf.models import ct2_dir, ct2_ready, is_onnx_model, onnx_dir, onnx_ready, ov_dir, ov_ready, status_lines
 from utterleaf.host import doctor_host_lines
 from utterleaf.settings import launch_settings
 from utterleaf.theme import leaf_image
@@ -48,6 +55,7 @@ from utterleaf.transcribe import (
     resolve_name,
     transcribe,
     transcribe_preview,
+    transcribe_stream,
 )
 
 log = logging.getLogger("utterleaf")
@@ -84,6 +92,16 @@ class _EndpointTake:
     format_command: str | None = None
 
 
+@dataclass(frozen=True)
+class _StreamTailTake:
+    """Final uncommitted tail of a take that already streamed words."""
+
+    target: object
+    committer: StreamCommitter
+    live_typed: str = ""
+    before_field: object = None
+
+
 @dataclass
 class _ReviewState:
     generation: int
@@ -117,7 +135,7 @@ def status_hint(cfg: Config) -> str:
     """Tray / idle copy for the current hotkey mode."""
     if is_wayland():
         return "desktop shortcut: utterleaf --toggle"
-    verb = "hold" if cfg.mode == "hold" else "press"
+    verb = "hold or tap" if cfg.mode == "hybrid" else "hold" if cfg.mode == "hold" else "press"
     return f"{verb} {cfg.hotkey}"
 
 
@@ -220,6 +238,8 @@ class Utterleaf:
         self._recording_deadline = 0.0
         self._recording_draft = ""
         self._lock = threading.Lock()
+        self._icon_lock = threading.Lock()
+        self._icon_color = ""
         self._capture_lock = threading.RLock()
         self._reload_lock = threading.Lock()
         self._presentation_lock = threading.RLock()
@@ -240,6 +260,10 @@ class Utterleaf:
         self._display_caption = ""
         self._indicator_generation = 0
         self.indicator = Indicator(enabled=cfg.indicator and cfg.tray)
+        if hasattr(self.indicator, "set_level_source"):
+            self.indicator.set_level_source(lambda: getattr(self.recorder, "level", 0.0))
+        if hasattr(self.indicator, "set_levels_source"):
+            self.indicator.set_levels_source(lambda: getattr(self.recorder, "levels", ()))
         if cfg.tray:
             # Render before installing hotkeys, never on the path to mic start.
             for color in ("idle", "recording", "busy", "error"):
@@ -248,6 +272,8 @@ class Utterleaf:
     def _needs_download(self, chosen, cfg: Config | None = None) -> bool:
         """True when the picked backend still has to fetch its weights."""
         name = resolve_name(cfg if cfg is not None else self.cfg)
+        if is_onnx_model(name):
+            return not onnx_ready(onnx_dir(name))
         if chosen.backend == "openvino":
             repo = ov_model_id(name)
             return not (repo and ov_ready(ov_dir(repo)))
@@ -368,6 +394,27 @@ class Utterleaf:
             start_field = edit_target.read_field() if take_config.speech_end_enabled else None
             self._recording_deadline = 0.0
             self._recording_draft = ""
+            use_stream = bool(take_config.live_preview or take_config.live_typing)
+            self._stream_committer = StreamCommitter() if use_stream else None
+            self._live_typing_active = bool(
+                take_config.live_typing
+                and sys.platform == "win32"
+                and not (take_config.speech_end_enabled and not take_config.speech_end_insert)
+            )
+            self._live_typed_text = ""
+            self._live_target = start_target
+            self._live_before = (
+                start_field
+                if start_field is not None
+                else (edit_target.read_field() if self._live_typing_active else None)
+            )
+            self._live_leading_space = bool(
+                continuation is not None
+                and self.last_text
+                and not (self.last_text + self._last_suffix).endswith((" ", "\n"))
+            )
+            self._live_vocab = load_vocabulary() if self._live_typing_active else []
+            self._live_snippets = load_snippets() if self._live_typing_active else {}
             log.info("Recording")
             self._set_icon("recording", "listening", badge="listening",
                            caption=self._recording_caption())
@@ -375,7 +422,7 @@ class Utterleaf:
             self._schedule_capture_check(self._cut_id)
             self._start_speech_endpoint(self._cut_id, start_target, start_app,
                                         continuation, take_config, start_field)
-            if self.cfg.live_preview and self.indicator.enabled:
+            if use_stream:
                 self._preview_stop.clear()
                 threading.Thread(target=self._preview_loop, args=(self._cut_id,), daemon=True).start()
         except Exception as exc:
@@ -565,10 +612,78 @@ class Utterleaf:
         if endpoint is not None:
             endpoint.cancel()
 
-    def _preview_loop(self, cut_id: int) -> None:
-        while not self._preview_stop.wait(0.75):
-            if self.state != "recording" or cut_id != self._cut_id:
+    def _on_lock_recording(self) -> None:
+        with self._capture_lock:
+            if self.state != "recording" or self._stop.is_set():
                 return
+            log.info("Recording locked hands-free")
+            beep("lock", self.cfg.beep)
+            self._set_icon("recording", "listening (locked)", badge="locked")
+
+    def _preview_loop(self, cut_id: int) -> None:
+        while not self._preview_stop.wait(0.18):
+            if self._stop.is_set() or self.state != "recording" or cut_id != self._cut_id:
+                return
+            committer = getattr(self, "_stream_committer", None)
+            if committer is not None and not committer.fell_behind:
+                snap_fn = getattr(self.recorder, "snapshot_from", None)
+                if callable(snap_fn):
+                    audio, win_start = snap_fn(committer.decode_start_sample, max_seconds=15.0)
+                    win_secs = self.recorder.seconds(audio)
+                    if win_secs < 0.35:
+                        continue
+                    try:
+                        words = transcribe_stream(
+                            audio, self.cfg, initial_prompt=committer.context_prompt()
+                        )
+                    except Exception:
+                        log.debug("Background stream decode failed", exc_info=True)
+                        continue
+                    with self._capture_lock:
+                        if (
+                            self._stop.is_set()
+                            or self.state != "recording"
+                            or cut_id != self._cut_id
+                            or self._preview_stop.is_set()
+                            or self._stream_committer is not committer
+                        ):
+                            return
+                        confirmed = committer.feed(words, win_start, win_secs)
+                        if committer.has_committed:
+                            self._recording_draft = committer.raw_committed[-120:]
+                        if confirmed and getattr(self, "_live_typing_active", False):
+                            if (
+                                not self._live_typed_text
+                                and self.cfg.text_cleanup
+                                and looks_like_command_start(
+                                    confirmed,
+                                    snippets=getattr(self, "_live_snippets", None),
+                                )
+                            ):
+                                self._live_typing_active = False
+                                log.info("Deferred live typing for voice command/snippet; will execute on release")
+                                continue
+                            out = format_live_chunk(
+                                confirmed,
+                                self._live_typed_text,
+                                remove_fillers=self.cfg.remove_fillers,
+                                text_cleanup=self.cfg.text_cleanup,
+                                leading_space=self._live_leading_space,
+                                vocab=self._live_vocab,
+                            )
+                            if out:
+                                typed = type_text(
+                                    out,
+                                    target=self._live_target,
+                                    cancel=lambda: self._stop.is_set() or self._preview_stop.is_set(),
+                                )
+                                if typed == "typed":
+                                    self._live_typed_text += out
+                                    self._edit_receipt = None
+                                else:
+                                    self._live_typing_active = False
+                                    log.info("Live typing paused (%s); will recover on release", typed)
+                    continue
             if not self.indicator.enabled:
                 continue
             audio = self.recorder.snapshot(max_seconds=4.0)
@@ -704,28 +819,68 @@ class Utterleaf:
                 log.warning("Microphone capture interrupted during recording tail")
                 target = _InterruptedTake(reason)
                 continuation = None
+        committer = getattr(self, "_stream_committer", None)
+        live_typed = getattr(self, "_live_typed_text", "")
+        live_target = getattr(self, "_live_target", target)
+        live_before = getattr(self, "_live_before", None)
+        self._stream_committer = None
+        self._live_typed_text = ""
+        self._live_before = None
+        self._live_typing_active = False
+        stream_tail_audio = None
+        if (
+            committer is not None
+            and committer.has_committed
+            and not committer.fell_behind
+            and not isinstance(target, (_InterruptedTake, _EndpointTake))
+            and callable(getattr(self.recorder, "snapshot_from", None))
+        ):
+            try:
+                cand_audio, actual_start = self.recorder.snapshot_from(
+                    committer.decode_start_sample, max_seconds=16.0
+                )
+                # Only use the fast tail path when zero audio was skipped past decode_start_sample.
+                if actual_start <= committer.decode_start_sample + 2400:
+                    stream_tail_audio = cand_audio
+                else:
+                    committer.fell_behind = True
+            except Exception:
+                log.debug("Stream tail snapshot failed; falling back to full decode", exc_info=True)
+                stream_tail_audio = None
         audio = self.recorder.stop()
         try:
             self.recorder.close()
         except Exception:
             # A disconnected device must not discard audio already captured.
             log.warning("Microphone release failed", exc_info=True)
-        seconds = self.recorder.seconds(audio)
-        if seconds < self.cfg.min_seconds:
+        if stream_tail_audio is not None:
             if isinstance(audio, CaptureStore):
                 audio.close()
-            log.info("Ignored short tap (%.2fs)", seconds)
-            with self._lock:
-                if follow_on and self._job_running:
-                    return
-                self._cancel_job = False
-                self._job_running = False
-            clear_final()
-            if isinstance(target, _InterruptedTake):
-                self._flash("capture_error", f"{target.reason} Too little audio to recover.")
-            else:
-                self._flash("too_short")
-            return
+            audio = stream_tail_audio
+            pinned_target = live_target if live_typed else target
+            target = _StreamTailTake(pinned_target, committer, live_typed=live_typed, before_field=live_before)
+        elif live_typed and committer is not None and not isinstance(target, (_InterruptedTake, _EndpointTake)):
+            # Live typing already delivered a prefix into the user's app before the
+            # streaming window fell back to a full-take decode. Keep live_typed attached
+            # so _finish reconciles against it instead of pasting the whole take twice.
+            target = _StreamTailTake(live_target, committer, live_typed=live_typed, before_field=live_before)
+        else:
+            seconds = self.recorder.seconds(audio)
+            if seconds < self.cfg.min_seconds:
+                if isinstance(audio, CaptureStore):
+                    audio.close()
+                log.info("Ignored short tap (%.2fs)", seconds)
+                with self._lock:
+                    if follow_on and self._job_running:
+                        return
+                    self._cancel_job = False
+                    self._job_running = False
+                clear_final()
+                if isinstance(target, _InterruptedTake):
+                    self._flash("capture_error", f"{target.reason} Too little audio to recover.")
+                else:
+                    self._flash("too_short")
+                return
         with self._lock:
             if follow_on and self._job_running:
                 if self._queued_audio is not None:
@@ -775,6 +930,9 @@ class Utterleaf:
         self._cancel_speech_endpoint()
         self._cancel_limit_timer()
         self._preview_stop.set()
+        self._stream_committer = None
+        self._live_typed_text = ""
+        self._live_typing_active = False
         clear_final()
         with self._lock:
             self._discard_queued_stores()
@@ -803,37 +961,144 @@ class Utterleaf:
         cancelled = self._delivery_guard()
         try:
             endpoint_take = target if isinstance(target, _EndpointTake) else None
+            stream_tail = target if isinstance(target, _StreamTailTake) else None
             if endpoint_take is not None:
                 target = endpoint_take.target
                 continuation = endpoint_take.continuation
+            elif stream_tail is not None:
+                target = stream_tail.target
             take_config = endpoint_take.config if endpoint_take is not None else self.cfg
             if cancelled():
                 self._cancel_job = False
                 log.info("Paste skipped")
                 self._after_job()
                 return
-            if isinstance(audio, CaptureStore):
-                audio.wait_ready(cancelled)
-                if audio.error:
-                    target = _InterruptedTake(audio.error)
-                    endpoint_take = None
-                    continuation = None
-            app_name = (endpoint_take.app_name if endpoint_take is not None else
-                        "" if isinstance(target, _InterruptedTake) else foreground_app())
-            decode_started = time.perf_counter()
-            if isinstance(audio, CaptureStore):
-                parts = []
-                for chunk in audio_windows(audio.chunks(cancelled), cancel=cancelled):
-                    if cancelled():
-                        raise TranscriptionCancelled("Recording cancelled")
-                    parts.append(transcribe(chunk, take_config).strip())
-                    if cancelled():
-                        raise TranscriptionCancelled("Recording cancelled")
-                raw = " ".join(part for part in parts if part)
+            if stream_tail is not None and stream_tail.live_typed:
+                committer = stream_tail.committer
+                app_name = foreground_app()
+                decode_started = time.perf_counter()
+                raw_tail = ""
+                if isinstance(audio, CaptureStore):
+                    audio.wait_ready(cancelled)
+                    if not audio.error:
+                        parts = []
+                        for chunk in audio_windows(audio.chunks(cancelled), cancel=cancelled):
+                            if cancelled():
+                                raise TranscriptionCancelled("Recording cancelled")
+                            parts.append(transcribe(chunk, take_config).strip())
+                        raw_tail = " ".join(part for part in parts if part)
+                elif self.recorder.seconds(audio) >= 0.12:
+                    raw_tail = transcribe(audio, take_config)
+                audio_secs = self.recorder.seconds(audio)
+                log.info(
+                    "Dictation timing: stream_tail=%.2fs decode=%.3fs (live-typed)",
+                    audio_secs,
+                    time.perf_counter() - decode_started,
+                )
+                if cancelled():
+                    self._cancel_job = False
+                    self._after_job()
+                    return
+                tail_text = ""
+                if raw_tail.strip():
+                    polished = polish(
+                        raw_tail,
+                        app_name=app_name,
+                        remove_fillers=take_config.remove_fillers,
+                        fix_corrections=take_config.fix_corrections,
+                        text_cleanup=take_config.text_cleanup,
+                        output_format=take_config.output_format,
+                    )
+                    tail_text = polished.text if not polished.discarded else ""
+                tail_out = reconcile_live_tail(tail_text, stream_tail.live_typed)
+                full_text = (stream_tail.live_typed + tail_out).strip()
+                if full_text:
+                    self._remember_result(full_text)
+                if cancelled():
+                    self._cancel_job = False
+                    self._after_job()
+                    return
+                outcome = "pasted"
+                delivery_started = time.perf_counter()
+                if tail_out:
+                    typed = type_text(tail_out, target=target, cancel=cancelled)
+                    if typed == "typed":
+                        outcome = "pasted"
+                    elif typed in {"uncertain", "cancelled"}:
+                        outcome = typed
+                    elif typed == "target":
+                        copied = copy_text(full_text or tail_out)
+                        outcome = "clipboard" if copied else "fail"
+                    else:
+                        outcome = paste(
+                            tail_out,
+                            restore_clipboard=self.cfg.restore_clipboard,
+                            target=target,
+                            cancel=cancelled,
+                        )
+                log.info(
+                    "Dictation timing: delivery=%.3fs outcome=%s (live-typed)",
+                    time.perf_counter() - delivery_started,
+                    outcome,
+                )
+                if self._delivery_interrupted(outcome):
+                    return
+                if outcome == "pasted":
+                    delivered = stream_tail.live_typed + tail_out
+                    self._edit_receipt = edit_target.capture(stream_tail.before_field, delivered)
+                    self._last_prefix = " " if delivered.startswith(" ") else ""
+                    self._last_suffix = ""
+                    self.last_text = full_text
+                    self.last_app = app_name
+                    self.last_target = target
+                    self.last_paste_at = time.time()
+                    self._schedule_edit_expiry()
+                    beep("ok", self.cfg.beep)
+                    self._after_job("pasted", full_text)
+                    return
+                if outcome == "clipboard":
+                    beep("ok", self.cfg.beep)
+                    self._after_job("clipboard", "Focus moved. Your text is on the clipboard.")
+                    return
+                beep("err", self.cfg.beep)
+                self._after_job("no_paste", "Use Copy last dictation in the tray menu to recover your text.")
+                return
+            if stream_tail is not None:
+                committer = stream_tail.committer
+                app_name = foreground_app()
+                decode_started = time.perf_counter()
+                raw_tail = ""
+                if self.recorder.seconds(audio) >= 0.12:
+                    raw_tail = transcribe(audio, take_config)
+                raw = committer.combine_raw(raw_tail, from_decode_start=True)
+                log.info(
+                    "Dictation timing: stream_tail=%.2fs decode=%.3fs (instant)",
+                    len(audio) / 16000,
+                    time.perf_counter() - decode_started,
+                )
             else:
-                raw = transcribe(audio, take_config)
-            log.info("Dictation timing: audio=%.2fs decode=%.3fs",
-                     len(audio) / 16000, time.perf_counter() - decode_started)
+                if isinstance(audio, CaptureStore):
+                    audio.wait_ready(cancelled)
+                    if audio.error:
+                        target = _InterruptedTake(audio.error)
+                        endpoint_take = None
+                        continuation = None
+                app_name = (endpoint_take.app_name if endpoint_take is not None else
+                            "" if isinstance(target, _InterruptedTake) else foreground_app())
+                decode_started = time.perf_counter()
+                if isinstance(audio, CaptureStore):
+                    parts = []
+                    for chunk in audio_windows(audio.chunks(cancelled), cancel=cancelled):
+                        if cancelled():
+                            raise TranscriptionCancelled("Recording cancelled")
+                        parts.append(transcribe(chunk, take_config).strip())
+                        if cancelled():
+                            raise TranscriptionCancelled("Recording cancelled")
+                    raw = " ".join(part for part in parts if part)
+                else:
+                    raw = transcribe(audio, take_config)
+                log.info("Dictation timing: audio=%.2fs decode=%.3fs",
+                         len(audio) / 16000, time.perf_counter() - decode_started)
             # Esc may arrive during a long decode. Check again before editing
             # or pasting into the user's app, not just before transcription.
             if cancelled():
@@ -1056,6 +1321,12 @@ class Utterleaf:
                 target=target,
                 cancel=cancelled,
             )
+            if outcome == "fail" and sys.platform == "win32" and "\n" not in to_paste and "\r" not in to_paste:
+                typed = type_text(to_paste, target=target, cancel=cancelled)
+                if typed == "typed":
+                    outcome = "pasted"
+                elif typed in {"uncertain", "cancelled"}:
+                    outcome = typed
             log.info("Dictation timing: delivery=%.3fs outcome=%s",
                      time.perf_counter() - delivery_started, outcome)
             if self._delivery_interrupted(outcome):
@@ -1090,6 +1361,7 @@ class Utterleaf:
             self._after_job("transcribe", "Try another take. If this repeats, open Settings → Help & diagnostics.")
             return
         finally:
+            clear_final()
             if isinstance(audio, CaptureStore):
                 audio.close()
 
@@ -1189,6 +1461,11 @@ class Utterleaf:
             self._recent_generation = self.recent_dictation.put(text)
         if state is not None and state.handle is not None:
             state.handle.close()
+        if self.icon is not None:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
 
     def _present_review(self, text: str, take: _EndpointTake) -> bool:
         from utterleaf.review_ui import launch_review
@@ -1222,6 +1499,11 @@ class Utterleaf:
             self._review_generation += 1
         if state is not None and state.handle is not None:
             state.handle.close()
+        if self.icon is not None:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
 
     def _review_action(self, generation: int, action: str) -> None:
         cancelled = self._delivery_guard()
@@ -1287,6 +1569,11 @@ class Utterleaf:
             self._clear_edit_context()
         if state is not None and state.handle is not None:
             state.handle.close()
+        if self.icon is not None:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
 
     def copy_last_dictation(self) -> bool:
         text = self.recent_dictation.get()
@@ -1305,6 +1592,11 @@ class Utterleaf:
         self._close_review()
         self.recent_dictation.clear()
         self._clear_edit_context()
+        if self.icon is not None:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
         if self.state == "idle":
             self._idle()
 
@@ -1447,8 +1739,15 @@ class Utterleaf:
             self._display_color = color
             self._reported_status = presentation_reply(color)
             if self.icon is not None:
-                self.icon.icon = leaf_image(color)
-                self.icon.title = tray_title(self._status)
+                with self._icon_lock:
+                    try:
+                        if color != self._icon_color:
+                            self.icon.icon = leaf_image(color)
+                            self._icon_color = color
+                        self.icon.title = tray_title(self._status)
+                    except OSError:
+                        # pystray's Win32 backend can briefly race DestroyIcon during rapid state changes.
+                        log.debug("Tray icon update skipped due to OS handle race", exc_info=True)
             if badge is not None:
                 self._display_badge, self._display_caption = badge, caption
                 self._indicator_generation += 1
@@ -1456,6 +1755,10 @@ class Utterleaf:
 
     def quit(self) -> None:
         self._stop.set()
+        self._preview_stop.set()
+        self._stream_committer = None
+        self._live_typed_text = ""
+        self._live_typing_active = False
         from utterleaf.settings_instance import request_close
         request_close()
         request_close("files")
@@ -1599,6 +1902,7 @@ class Utterleaf:
                 on_start=self.start_recording,
                 on_stop=self.stop_recording,
                 on_cancel=self.cancel_recording,
+                on_lock=self._on_lock_recording,
             )
             self.hotkey.start()
             log.info("Dictation control: %s", status_hint(new))
@@ -1632,6 +1936,10 @@ class Utterleaf:
             return
         self.indicator.close()
         self.indicator = Indicator(enabled=want)
+        if hasattr(self.indicator, "set_level_source"):
+            self.indicator.set_level_source(lambda: getattr(self.recorder, "level", 0.0))
+        if hasattr(self.indicator, "set_levels_source"):
+            self.indicator.set_levels_source(lambda: getattr(self.recorder, "levels", ()))
         self.indicator.start()
         with self._presentation_lock:
             if not self._stop.is_set():
@@ -1658,6 +1966,54 @@ class Utterleaf:
                     self._update_countdown(self._cut_id)
                 elif self.state == "busy":
                     self.indicator.set("transcribing")
+            if self.icon is not None:
+                self.icon.update_menu()
+
+    def toggle_live_typing(self) -> None:
+        """Toggle Windows live-typing preference without overwriting other settings."""
+        from dataclasses import replace
+        from utterleaf.config import load, save
+        try:
+            enabled = not self.cfg.live_typing
+            save(replace(load(), live_typing=enabled))
+        except Exception:
+            log.exception("Could not save the live typing preference")
+            self._set_icon("error", "Could not save live typing preference; open Settings")
+            return
+        with self._capture_lock:
+            self.cfg.live_typing = enabled
+            if self.icon is not None:
+                self.icon.update_menu()
+
+    def set_mode(self, mode: str) -> None:
+        """Switch shortcut mode (hold / hybrid / toggle) directly from the tray."""
+        if mode not in {"hold", "hybrid", "toggle"} or mode == self.cfg.mode:
+            return
+        from dataclasses import replace
+        from utterleaf.config import load, save
+        try:
+            save(replace(load(), mode=mode))
+        except Exception:
+            log.exception("Could not save the shortcut mode preference")
+            self._set_icon("error", "Could not save shortcut mode; open Settings")
+            return
+        with self._capture_lock:
+            self.cfg.mode = mode
+            if self.hotkey is not None:
+                try:
+                    self.hotkey.stop()
+                except Exception:
+                    pass
+                self.hotkey = HotkeyWatcher(
+                    self.cfg.hotkey,
+                    mode=self.cfg.mode,
+                    suppress=self.cfg.suppress_hotkey,
+                    on_start=self.start_recording,
+                    on_stop=self.stop_recording,
+                    on_cancel=self.cancel_recording,
+                    on_lock=self._on_lock_recording,
+                )
+                self.hotkey.start()
             if self.icon is not None:
                 self.icon.update_menu()
 
@@ -1704,6 +2060,7 @@ class Utterleaf:
             on_start=self.start_recording,
             on_stop=self.stop_recording,
             on_cancel=self.cancel_recording,
+            on_lock=self._on_lock_recording,
         )
         self.hotkey.start()
         log.info("Dictation control: %s", status_hint(self.cfg))
@@ -1722,14 +2079,34 @@ class Utterleaf:
             Menu.SEPARATOR,
             # default=True: a left-click on the tray icon opens Settings.
             MenuItem("Settings…", lambda *_: launch_settings(), default=True),
-            MenuItem("Copy last dictation (2 min)", lambda *_: self.copy_last_dictation()),
-            MenuItem("Forget last dictation", lambda *_: self.forget_last_dictation()),
+            MenuItem(
+                "Copy last dictation (2 min)",
+                lambda *_: self.copy_last_dictation(),
+                enabled=lambda _: bool(self.recent_dictation.get()),
+            ),
+            MenuItem(
+                "Forget last dictation",
+                lambda *_: self.forget_last_dictation(),
+                enabled=lambda _: bool(self.recent_dictation.get()),
+            ),
             Menu.SEPARATOR,
             MenuItem("Floating indicator", lambda *_: self.toggle_indicator(),
                      checked=lambda _: self.cfg.indicator),
+            MenuItem("Type words live", lambda *_: self.toggle_live_typing(),
+                     checked=lambda _: self.cfg.live_typing,
+                     visible=sys.platform == "win32"),
+            MenuItem("Shortcut mode", Menu(
+                MenuItem("Hold to talk", lambda *_: self.set_mode("hold"),
+                         checked=lambda _: self.cfg.mode == "hold", radio=True),
+                MenuItem("Hold or tap to lock", lambda *_: self.set_mode("hybrid"),
+                         checked=lambda _: self.cfg.mode == "hybrid", radio=True),
+                MenuItem("Press to start / stop", lambda *_: self.set_mode("toggle"),
+                         checked=lambda _: self.cfg.mode == "toggle", radio=True),
+            )),
             MenuItem("Tools", Menu(
                 MenuItem("Transcribe a file…", lambda *_: self._launch_files()),
                 MenuItem("Open vocabulary file", lambda *_: open_path(dictionary_path())),
+                MenuItem("Open snippets file", lambda *_: open_path(ensure_snippets_file())),
                 MenuItem("Open diagnostic log", lambda *_: open_path(log_path())),
             )),
             Menu.SEPARATOR,

@@ -217,3 +217,44 @@ def test_failed_atomic_write_preserves_old_file_and_removes_temporary(tmp_path, 
         atomic_write_text(path, "new vocabulary")
     assert path.read_text(encoding="utf-8") == "old vocabulary"
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_apply_form_saves_hybrid_mode_and_validates_snippets(tmp_path, monkeypatch):
+    from utterleaf import config, settings, snippets
+
+    monkeypatch.setattr(config, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(settings, "set_startup", lambda _enabled: None)
+
+    updated = settings.apply_form(
+        Config(),
+        hotkey="ctrl+win",
+        mode="hybrid",
+        model="small",
+        device="auto",
+        language="en",
+        denoise="auto",
+        beep=True,
+        indicator=True,
+        start_at_login=False,
+        snippets="work email = alex@example.com\n",
+    )
+    assert updated.mode == "hybrid"
+    assert config.load().mode == "hybrid"
+    assert snippets.load_snippets() == {"work email": "alex@example.com"}
+
+    with pytest.raises(settings.FormValidationError) as caught:
+        settings.apply_form(
+            Config(),
+            hotkey="ctrl+win",
+            mode="hybrid",
+            model="small",
+            device="auto",
+            language="en",
+            denoise="auto",
+            beep=True,
+            indicator=True,
+            start_at_login=False,
+            snippets="broken snippet without equals\n",
+        )
+    assert caught.value.field == "snippets"
+
