@@ -64,7 +64,7 @@ jobs:
           $ver = & '.\dist-rs\Utterleaf-Windows-x64\utterleaf-rs-cli.exe' --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "CLI version: $ver"
-          if ($ver -ne 'Utterleaf (Native Rust) v0.5.0') { throw "Unexpected CLI version: $ver" }
+          if ($ver -ne 'Utterleaf (Native Rust) v0.5.1') { throw "Unexpected CLI version: $ver" }
           $polished = & '.\dist-rs\Utterleaf-Windows-x64\utterleaf-rs-cli.exe' --polish 'um how does utter leaf work'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "CLI polish: $polished"

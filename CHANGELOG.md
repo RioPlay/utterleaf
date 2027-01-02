@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - Add a native Rust app for Linux on KDE Plasma Wayland (`Utterleaf-rs-linux-x64.tar.gz`): a shortcut chosen in the desktop's own prompt, including Ctrl+Super, an on-screen microphone level, and a GTK 4 settings window. It needs no remote control permission and never types for you: dictated text goes to the clipboard.
 - Join the Rust macOS and Linux work with `main`, so all desktop Rust code is built and tested from one branch.

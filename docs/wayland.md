@@ -8,8 +8,8 @@ desktop. Passing Linux CI does not establish working native Wayland dictation:
 the existing release smoke test uses Xvfb, including its simulated Wayland run.
 
 > **KDE Plasma:** use the native Rust app instead. It asks the desktop for its
-> shortcut and needs none of the helpers below. Until a release includes
-> `Utterleaf-rs-linux-x64.tar.gz`, [build it](../desktop-rs/README.md#linux-tray-app-developer-build).
+> shortcut and needs none of the helpers below. Download
+> `Utterleaf-rs-linux-x64.tar.gz` and follow [its guide](../desktop-rs/README.md#linux-tray-app-developer-build).
 > This guide covers the Python app, which GNOME and other desktops still need.
 
 ## Identify the failing step
