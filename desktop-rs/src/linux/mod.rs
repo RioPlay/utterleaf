@@ -24,6 +24,7 @@ mod clipboard;
 mod dbus;
 pub mod launcher;
 pub mod link;
+pub mod microphones;
 pub mod model;
 mod overlay;
 mod portal;

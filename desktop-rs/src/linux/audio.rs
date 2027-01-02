@@ -1,6 +1,7 @@
 //! Microphone input through ALSA (alsa/pcm.h). PipeWire and PulseAudio both
 //! provide the "default" device, so the desktop's input choice applies unless
 //! the user picked a source by name.
+use super::microphones;
 use crate::{
     dictation::Capture,
     wav::{MAX_CAPTURE_SAMPLES, SAMPLE_RATE},
@@ -24,6 +25,7 @@ const RW_INTERLEAVED: i32 = 3;
 const FRAMES: usize = SAMPLE_RATE / 50;
 const EAGAIN: i64 = -11;
 const ERROR: &str = "Cannot open the microphone";
+const MISSING: &str = "The chosen microphone is not connected";
 
 #[link(name = "asound")]
 unsafe extern "C" {
@@ -82,6 +84,10 @@ unsafe impl Send for Device {}
 
 impl Device {
     fn open(microphone: &str) -> Result<Self, &'static str> {
+        // PipeWire would quietly record from the default input instead.
+        if !microphone.is_empty() && !microphones::list().iter().any(|m| m.name == microphone) {
+            return Err(MISSING);
+        }
         let names = devices(microphone).ok_or(ERROR)?;
         names
             .iter()
@@ -280,6 +286,12 @@ mod tests {
         for name in ["x\"}", "a b", "x,SERVER=y", "{type file}", "é"] {
             assert!(devices(name).is_none(), "{name}");
         }
+    }
+
+    /// Nothing is opened, whether or not a sound server is running.
+    #[test]
+    fn a_missing_microphone_never_falls_back_to_the_default() {
+        assert_eq!(Input::start("utterleaf.not.there").err(), Some(MISSING));
     }
 
     /// Opens the "default" ALSA input, so it only runs on request. Point

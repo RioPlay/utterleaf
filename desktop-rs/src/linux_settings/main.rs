@@ -1,7 +1,6 @@
 //! The Linux settings window. The tray app starts it and answers over stdin;
 //! every preference is a local file that only Save writes.
 use gtk::Ui;
-use microphones::Microphone;
 use std::{
     io::{self, Write},
     path::Path,
@@ -15,13 +14,13 @@ use utterleaf_core::{
         audio::{self, Input},
         launcher,
         link::{MODELS, Pack, ToApp, ToWindow},
+        microphones::{self, Microphone},
         window::TOKEN,
     },
 };
 
 mod gtk;
 mod layout;
-mod microphones;
 
 const MODES: [&str; 3] = ["hybrid", "hold", "toggle"];
 const FORMATS: [&str; 2] = ["prose", "markdown"];
