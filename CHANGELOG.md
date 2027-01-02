@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased — 0.4.6 RC3 candidate
+## 0.5.0
+
+- Add local Parakeet TDT v2 (English) and v3 (multilingual) ONNX speech recognition (`onnx-asr 0.13.0`, `onnxruntime 1.28.0`) alongside `faster-whisper`, keeping network access disabled unless explicitly requested for model downloads.
+- Add sentence-anchored LocalAgreement-2 incremental streaming decode (`utterleaf/streaming.py`) with full-take fallback and optional Windows `live_typing` suffix updates.
+- Fix Windows `Ctrl+Win` Start Menu suppression across press/release sequences, move hotkey dispatch off the low-level hook thread, and add `hybrid` hold/tap-to-lock activation.
+- Add local voice snippets (`utterleaf/snippets.py`), spoken casing commands (`camel case`, `snake case`, `kebab case`), `"Correct [old] to [new]"` replacement, and question-mark detection.
+- Rebuild desktop dark-glass Settings theme, click-to-record hotkey capture, async Windows audio cues, and active-monitor 0%-idle-CPU floating waveform pill.
+- Add zero-external-Cargo-dependency native Windows Rust desktop port (`desktop-rs/`, `utterleaf-rs` and `utterleaf-rs-cli`) with hash-verified ONNX Runtime 1.28.0 portable staging (`desktop-rs/stage-portable.ps1`).
+- Bump `filelock` to `4.3.0` to resolve upstream advisories while retaining verified Windows runtime and third-party license notices.
+
+## 0.4.6 pre-release series (consolidated into 0.5.0)
 
 - Modernize the desktop shell, landing/status surface, Settings, recovery flows,
   and supporting windows while preserving the established Tk architecture.

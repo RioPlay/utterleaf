@@ -25,7 +25,7 @@ class ModelInstallation:
 
 _NAME_ORDER = (
     "tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium",
-    "medium.en", "large-v3", "distil-small.en",
+    "medium.en", "large-v3", "distil-small.en", "parakeet-v2", "parakeet-v3",
 )
 _CT2_FILES = (*CT2_REQUIRED, "vocabulary.txt", "vocabulary.json")
 _CHANGED = "Setup files changed during this check. Refresh the inventory to check them again."
@@ -89,6 +89,11 @@ def inventory_models() -> tuple[ModelInstallation, ...]:
     order = {name: index for index, name in enumerate(_NAME_ORDER)}
     result = []
     for name in sorted(GUIDED_NAMES, key=lambda value: (order.get(value, len(order)), value)):
+        if models.is_onnx_model(name):
+            entry = _installation(name, "onnx", models.onnx_dir(name), models.ONNX_REQUIRED_FILES)
+            if entry is not None:
+                result.append(entry)
+            continue
         entry = _installation(name, "ctranslate2", models.ct2_dir(name), _CT2_FILES)
         if entry is not None:
             result.append(entry)

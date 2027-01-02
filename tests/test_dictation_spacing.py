@@ -205,3 +205,10 @@ def test_native_right_delimiters_do_not_duplicate_inferred_full_stop():
 @pytest.mark.parametrize(("after", "expected"), [(")", "Hello."), ('"', "Hello. "), ("!", "Hello.")])
 def test_native_right_quotes_parentheses_and_exclamation_keep_punctuation(after, expected):
     assert prepare_delivery("Hello.", neighbors=("(", after)).payload == expected
+
+
+def test_code_mode_separates_consecutive_dictated_sentences():
+    first = prepare_delivery("Looks a bit better.", code_mode=True)
+    second = prepare_delivery("The only issue is this.", previous_delivered=first.payload, code_mode=True)
+    assert first.payload + second.payload == "Looks a bit better. The only issue is this."
+

@@ -495,6 +495,31 @@ def test_close_releases_stream_even_when_stop_fails():
     assert recorder._stream is None
 
 
+def test_close_releases_stream_even_when_capture_storage_close_fails():
+    recorder = Recorder(continuous=True)
+    failure = OSError("Temporary audio could not be closed")
+    events = []
+
+    def close_store():
+        events.append("close storage")
+        raise failure
+
+    recorder._store = SimpleNamespace(close=close_store)
+    recorder._stream = SimpleNamespace(
+        stop=lambda: events.append("stop microphone"),
+        close=lambda: events.append("close microphone"),
+    )
+    recorder.recording = True
+
+    with pytest.raises(OSError) as caught:
+        recorder.close()
+
+    assert caught.value is failure
+    assert not recorder.recording
+    recorder.close()
+    assert events == ["close storage", "stop microphone", "close microphone"]
+
+
 def test_windows_shared_host_selection_preserves_named_mic(monkeypatch):
     from utterleaf import audio
     monkeypatch.setattr(audio.sys, "platform", "win32")

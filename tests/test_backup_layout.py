@@ -147,15 +147,15 @@ def test_backup_first_mouse_press_keeps_visible_checkbox_at_original_position(ki
         dialog.preview.focus_force()
         dialog.root.update()
         canvas = dialog.options_canvas
-        canvas.yview_moveto(0)
-        dialog.root.update()
+        # Aim for the middle of the viewport. Tk clamps scrolling at the
+        # content edges, so the realized position can vary by layout.
         region = canvas.bbox("all")
-        content_y = checkbox.winfo_rooty() - canvas.winfo_rooty()
-        canvas.yview_moveto((content_y - 40) / (region[3] - region[1]))
+        content_y = checkbox.winfo_rooty() - dialog.options_body.winfo_rooty()
+        margin = (canvas.winfo_height() - checkbox.winfo_height()) // 2
+        canvas.yview_moveto((content_y - margin) / (region[3] - region[1]))
         dialog.root.update()
         assert dialog.root.focus_get() == dialog.preview
-        assert checkbox.winfo_rooty() - canvas.winfo_rooty() == pytest.approx(40, abs=1)
-        assert_bounds(checkbox, canvas)
+        assert_canvas_bounds(checkbox, canvas, dialog.options_body)
         before_view = canvas.yview()
         before_position = (checkbox.winfo_rootx(), checkbox.winfo_rooty())
         before_choices = {name: variable.get() for name, variable in dialog.selected.items()}

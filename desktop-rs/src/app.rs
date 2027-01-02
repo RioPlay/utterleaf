@@ -39,6 +39,10 @@ pub fn run_entry(args: &[String], is_cli: bool) -> i32 {
                 print_help();
                 return 0;
             }
+            "--version" | "-V" => {
+                println!("Utterleaf (Native Rust) v{}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
             "--doctor" => {
                 run_doctor();
                 return 0;
@@ -189,7 +193,8 @@ fn print_help() {
            --screenshot-settings <BMP> [PAGE] [DPI] Render Settings GUI snapshot\n\
            --screenshot-pill <BMP>                 Render floating waveform pill showcase\n\
            --no-tray                               Run without registering a system tray icon\n\
-           --help                                  Show this help message",
+           --version, -V                           Print version and exit\n\
+           --help, -h                              Show this help message",
         env!("CARGO_PKG_VERSION")
     );
 }

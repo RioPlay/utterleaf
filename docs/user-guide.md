@@ -432,8 +432,8 @@ Created on first run. Everyday use is Settings. The toml is for people who want 
 
 ```toml
 hotkey = "ctrl+win"     # macOS/Linux default is "ctrl+shift+space"
-mode = "hold"           # hold | toggle
-model = "small.en"      # or small.multilingual; other guided sizes work likewise
+mode = "hold"           # hold | hybrid | toggle
+model = "small.en"      # parakeet-v2, parakeet-v3, small.en, small.multilingual, etc.
 device = "auto"         # auto | gpu | cpu
 language = "en"         # or auto / another supported language code
 microphone = ""         # empty = system default

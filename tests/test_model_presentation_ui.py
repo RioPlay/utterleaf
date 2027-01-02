@@ -54,6 +54,7 @@ def test_guided_pack_and_complete_language_choices_store_canonical_values(window
         "Small · multilingual", "Small · English only",
         "Medium · multilingual", "Medium · English only",
         "Large v3 · multilingual", "Distilled Small · English only",
+        "Parakeet v2 · English only", "Parakeet v3 · multilingual",
     )
     assert len(language_values) == 101
     assert "Automatic detection" in language_values

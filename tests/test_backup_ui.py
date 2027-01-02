@@ -213,8 +213,10 @@ def test_dialog_focus_reveals_scrollable_options_without_moving_footer(context):
         collect(dialog.options_body)
         assert controls
         for control in controls:
-            control.focus_set()
+            # Xvfb has no window manager to activate the dialog for focus_set().
+            control.focus_force()
             dialog.root.update()
+            assert dialog.root.focus_get() == control
             canvas_top = dialog.options_canvas.winfo_rooty()
             canvas_bottom = canvas_top + dialog.options_canvas.winfo_height()
             assert control.winfo_rooty() >= canvas_top

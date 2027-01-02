@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import json
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from utterleaf.host import default_hotkey
+
+log = logging.getLogger("utterleaf")
 
 
 def data_dir() -> Path:
@@ -28,6 +33,10 @@ def config_path() -> Path:
 
 def dictionary_path() -> Path:
     return data_dir() / "dictionary.txt"
+
+
+def snippets_path() -> Path:
+    return data_dir() / "snippets.txt"
 
 
 def log_path() -> Path:
@@ -73,6 +82,7 @@ class Config:
     tray: bool = True
     indicator: bool = False  # Tray status is sufficient by default; overlay is opt-in.
     live_preview: bool = False
+    live_typing: bool = False  # Explicit opt-in: stream words directly while speaking (Windows).
     beep: bool = True
     min_seconds: float = 0.35
     # Legacy round-trip field. Continuous desktop recording does not use a timer.
@@ -121,6 +131,7 @@ def _dump_toml(cfg: Config) -> str:
         f"tray = {str(cfg.tray).lower()}",
         f"indicator = {str(cfg.indicator).lower()}",
         f"live_preview = {str(cfg.live_preview).lower()}",
+        f"live_typing = {str(cfg.live_typing).lower()}",
         f"beep = {str(cfg.beep).lower()}",
         f"min_seconds = {cfg.min_seconds}",
         f"max_seconds = {cfg.max_seconds}",
@@ -133,19 +144,49 @@ def load() -> Config:
     path = config_path()
     if not path.exists():
         return Config()
-    raw = _parse_toml(path.read_text(encoding="utf-8"))
+    try:
+        raw = _parse_toml(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        # A malformed or non-UTF-8 file (sync-tool truncation, hand-edit typo)
+        # must not brick every launch. TOMLDecodeError and UnicodeDecodeError
+        # are both ValueError subclasses. Keep the file for the user and start
+        # from defaults; the next Settings save replaces it atomically.
+        log.warning("config.toml could not be parsed (%s); starting with defaults", type(exc).__name__)
+        _quarantine_corrupt_config(path)
+        return Config()
     known = {f.name for f in fields(Config)}
     values = {k: v for k, v in raw.items() if k in known}
-    # These opt-ins can trigger network access, an automatic stop or insertion.
+    # These opt-ins can trigger network access, an automatic stop, or live insertion.
     # A malformed or hand-edited file must fail closed instead of treating
     # truthy strings or numbers as consent.
-    for key in ("allow_network", "speech_end_enabled", "speech_end_insert"):
+    for key in ("allow_network", "speech_end_enabled", "speech_end_insert", "live_typing"):
         if key in values and type(values[key]) is not bool:
             values.pop(key)
     pause = values.get("speech_end_pause_seconds", 1.2)
     if (type(pause) not in {int, float} or not 0.5 <= float(pause) <= 3.0):
         values.pop("speech_end_pause_seconds", None)
+    for key in ("min_seconds", "max_seconds"):
+        if key not in values:
+            continue
+        value = values[key]
+        # Recording bounds: finite numbers only. bool is not a number here;
+        # NaN/inf fail isfinite; negative durations are rejected.
+        if type(value) not in {int, float} or not math.isfinite(float(value)) or value < 0:
+            values.pop(key, None)
+    if "mode" in values and values["mode"] not in {"hold", "toggle", "hybrid"}:
+        values.pop("mode", None)
     return Config(**values)
+
+
+def _quarantine_corrupt_config(path: Path) -> None:
+    """Move an unparseable config aside without deleting user data."""
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path.replace(path.with_name(f"{path.name}.corrupt-{stamp}"))
+    except OSError:
+        # Locked or unavailable: still start with defaults; the next save
+        # replaces the file atomically.
+        log.warning("Could not move the corrupt config aside; starting with defaults anyway")
 
 
 def save(cfg: Config) -> Path:

@@ -120,7 +120,7 @@ jobs:
           elseif ($IsLinux) { /usr/bin/python3 -m venv .venv; $py = './.venv/bin/python' }
           elseif ($IsMacOS) { $py = './.venv/bin/python' }
           else { python -m venv .venv; $py = './.venv/bin/python' }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $IsMacOS -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows) {
             & $py -m pip install --require-hashes -r packaging\requirements-windows-preview.txt
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -172,7 +172,7 @@ jobs:
           elseif ($IsLinux) { /usr/bin/python3 -m venv --system-site-packages .venv; $py = './.venv/bin/python' }
           elseif ($IsMacOS) { $py = './.venv/bin/python' }
           else { python -m venv .venv; $py = './.venv/bin/python' }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $IsMacOS -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsWindows) {
             & $py -m pip install --require-hashes -r packaging\requirements-windows-preview.txt
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

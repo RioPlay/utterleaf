@@ -16,6 +16,8 @@ _MODEL_NAMES = {
     "medium.en": "Medium English",
     "large-v3": "Large v3",
     "distil-small.en": "Distilled Small English",
+    "parakeet-v2": "Parakeet v2",
+    "parakeet-v3": "Parakeet v3",
 }
 PUBLIC_MODEL_TOKENS = frozenset(_MODEL_NAMES)
 
@@ -30,6 +32,8 @@ MODEL_PACK_LABELS = {
     "medium.en": "Medium · English only",
     "large-v3": "Large v3 · multilingual",
     "distil-small.en": "Distilled Small · English only",
+    "parakeet-v2": "Parakeet v2 · English only",
+    "parakeet-v3": "Parakeet v3 · multilingual",
 }
 
 
@@ -53,6 +57,6 @@ def model_purpose(name: str) -> str:
         return "Choose a speech model."
     if name not in _MODEL_NAMES:
         return "Custom model; supported languages depend on its configuration."
-    if name.endswith(".en"):
+    if name.endswith(".en") or name == "parakeet-v2":
         return "English-only speech recognition."
     return "Multilingual speech recognition."

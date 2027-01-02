@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+
+# Utterleaf runs speech inference through CTranslate2 / ONNX Runtime and uses
+# NumPy only for lightweight 1D audio buffering. Keep OpenBLAS single-threaded
+# so multi-core Windows hosts do not reserve hundreds of MB of unused buffers.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from utterleaf.offline import apply_offline_defaults
 
@@ -28,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audio-track", type=int, metavar="NUMBER", help="File audio track, counted from 1 (default: 1); not a stereo channel")
     parser.add_argument("--files", action="store_true", help="Open local file transcription and export")
     parser.add_argument("--model-setup-download", metavar="NAME", help=argparse.SUPPRESS)
-    parser.add_argument("--model-setup-backend", choices=("ctranslate2", "openvino"), help=argparse.SUPPRESS)
+    parser.add_argument("--model-setup-backend", choices=("ctranslate2", "openvino", "onnx"), help=argparse.SUPPRESS)
     parser.add_argument("--output", metavar="PATH", help="Explicit destination for file transcription")
     parser.add_argument("--format", choices=("txt", "srt", "vtt"), help="Output format (otherwise inferred from destination suffix)")
     parser.add_argument("--overwrite", action="store_true", help="Allow replacing the explicitly selected output file")
