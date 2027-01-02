@@ -32,6 +32,7 @@ impl HotkeyMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyEvent {
     Start,
+    StartFromTray(usize),
     Lock,
     Stop,
     Cancel,
@@ -147,11 +148,18 @@ struct HookState {
     /// Tracks exact Win VKs whose KeyDown was suppressed so KeyUp is ONLY swallowed if KeyDown was!
     swallowed_win: HashSet<u16>,
     win_masked_for_combo: bool,
+    // Keep the release paired with a consumed press across cancellation and reconfiguration.
+    swallowed_right_ctrl: bool,
     tx: mpsc::Sender<HotkeyEvent>,
 }
 
 impl HookState {
-    fn handle_key(&mut self, vk: u16, is_down: bool) -> bool {
+    fn reserves_right_ctrl(&self) -> bool {
+        self.mode == HotkeyMode::Hold
+            && matches!(self.hotkey.groups.as_slice(), [group] if group.as_slice() == [win32::VK_RCONTROL])
+    }
+
+    fn handle_key(&mut self, vk: u16, is_down: bool, own_window: bool) -> bool {
         let is_win = vk == win32::VK_LWIN || vk == win32::VK_RWIN;
 
         // Global Esc cancels an active take immediately
@@ -165,6 +173,16 @@ impl HookState {
         }
 
         let mut suppress = false;
+        if vk == win32::VK_RCONTROL {
+            if is_down {
+                if !self.pressed.contains(&vk) && self.reserves_right_ctrl() {
+                    self.swallowed_right_ctrl = !own_window;
+                }
+                suppress = self.swallowed_right_ctrl;
+            } else {
+                suppress = std::mem::take(&mut self.swallowed_right_ctrl);
+            }
+        }
 
         if is_down {
             let was_pressed = !self.pressed.insert(vk);
@@ -181,7 +199,11 @@ impl HookState {
                 }
             }
 
-            if !was_pressed && !self.combo_down && self.hotkey.is_satisfied(&self.pressed) {
+            if !was_pressed
+                && !self.combo_down
+                && self.hotkey.is_satisfied(&self.pressed)
+                && (!self.reserves_right_ctrl() || self.swallowed_right_ctrl)
+            {
                 self.combo_down = true;
                 // If Win was pressed FIRST (not swallowed), inject a synthetic 0xE8 mask key
                 // so Windows cancels the pending Start Menu tap cleanly without sticking Win!
@@ -294,11 +316,19 @@ unsafe extern "system" fn ll_keyboard_proc(
             let is_down = msg == win32::WM_KEYDOWN || msg == win32::WM_SYSKEYDOWN;
             let is_up = msg == win32::WM_KEYUP || msg == win32::WM_SYSKEYUP;
             if is_down || is_up {
-                let suppress = if let Ok(guard) = ACTIVE_HOOK_STATE.try_lock()
+                let suppress = if let Ok(guard) = ACTIVE_HOOK_STATE.lock()
                     && let Some(state_arc) = guard.as_ref()
-                    && let Ok(mut st) = state_arc.try_lock()
+                    && let Ok(mut st) = state_arc.lock()
                 {
-                    st.handle_key(kb.vk_code as u16, is_down)
+                    let vk = kb.vk_code as u16;
+                    // The Settings recorder needs the physical key when our own window has focus.
+                    let own_window = vk == win32::VK_RCONTROL && is_down && st.reserves_right_ctrl() && {
+                        let mut pid = 0;
+                        // The foreground HWND may disappear. In that case pid stays zero.
+                        unsafe { win32::GetWindowThreadProcessId(win32::GetForegroundWindow(), &mut pid) };
+                        pid == std::process::id()
+                    };
+                    st.handle_key(vk, is_down, own_window)
                 } else {
                     false
                 };
@@ -335,6 +365,7 @@ impl HotkeyWatcher {
             pressed_at: None,
             swallowed_win: HashSet::new(),
             win_masked_for_combo: false,
+            swallowed_right_ctrl: false,
             tx,
         }));
         *ACTIVE_HOOK_STATE.lock().unwrap() = Some(Arc::clone(&state));
@@ -386,9 +417,17 @@ impl HotkeyWatcher {
     pub fn reconfigure(&self, hotkey_spec: &str, mode: HotkeyMode) -> Result<(), String> {
         let hotkey = parse_hotkey(hotkey_spec)?;
         let mut st = self.state.lock().unwrap();
+        if st.hotkey == hotkey && st.mode == mode {
+            return Ok(());
+        }
+        if st.swallowed_right_ctrl && st.recording && !st.locked {
+            st.recording = false;
+            st.pressed_at = None;
+            let _ = st.tx.send(HotkeyEvent::Stop);
+        }
         st.hotkey = hotkey;
         st.mode = mode;
-        st.pressed.clear();
+        st.pressed.retain(|&vk| vk == win32::VK_RCONTROL);
         st.swallowed_win.clear();
         st.combo_down = false;
         st.win_masked_for_combo = false;
@@ -402,7 +441,7 @@ impl HotkeyWatcher {
         st.pressed_at = None;
     }
 
-    pub fn toggle_manual(&self) {
+    pub fn toggle_manual(&self, target: Option<usize>) {
         let mut st = self.state.lock().unwrap();
         if st.recording {
             st.recording = false;
@@ -411,7 +450,8 @@ impl HotkeyWatcher {
         } else {
             st.recording = true;
             st.locked = true;
-            let _ = st.tx.send(HotkeyEvent::Start);
+            let event = target.map_or(HotkeyEvent::Start, HotkeyEvent::StartFromTray);
+            let _ = st.tx.send(event);
         }
     }
 }
@@ -436,6 +476,92 @@ impl Drop for HotkeyWatcher {
 mod tests {
     use super::*;
 
+    fn right_ctrl_state(mode: HotkeyMode) -> (HookState, mpsc::Receiver<HotkeyEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let state = HookState {
+            hotkey: parse_hotkey("right ctrl").unwrap(),
+            mode,
+            pressed: HashSet::new(),
+            combo_down: false,
+            recording: false,
+            locked: false,
+            pressed_at: None,
+            swallowed_win: HashSet::new(),
+            win_masked_for_combo: false,
+            swallowed_right_ctrl: false,
+            tx,
+        };
+        (state, rx)
+    }
+
+    #[test]
+    fn manual_toggle_carries_tray_target_and_keeps_ipc_start() {
+        let (state, rx) = right_ctrl_state(HotkeyMode::Hold);
+        let watcher = HotkeyWatcher {
+            state: Arc::new(Mutex::new(state)),
+            thread_id: Arc::new(AtomicU32::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        };
+
+        watcher.toggle_manual(Some(42));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartFromTray(42)));
+        watcher.toggle_manual(Some(99));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        watcher.toggle_manual(None);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Start));
+        watcher.toggle_manual(None);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        watcher.toggle_manual(Some(0));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartFromTray(0)));
+    }
+
+    #[test]
+    fn right_ctrl_hold_consumes_press_repeat_and_release_with_left_ctrl_available() {
+        let (mut st, rx) = right_ctrl_state(HotkeyMode::Hold);
+        assert!(st.handle_key(win32::VK_RCONTROL, true, false));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Start));
+        assert!(st.handle_key(win32::VK_RCONTROL, true, false));
+        assert!(!st.handle_key(win32::VK_LCONTROL, true, false));
+        assert!(!st.handle_key(b'S' as u16, true, false));
+        assert!(!st.handle_key(b'S' as u16, false, false));
+        assert!(!st.handle_key(win32::VK_LCONTROL, false, false));
+        // Release also completes a non-live take; the hook never depends on delivery mode.
+        assert!(st.handle_key(win32::VK_RCONTROL, false, false));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn right_ctrl_hold_keeps_release_paired_across_focus_change_and_cancel() {
+        let (mut st, rx) = right_ctrl_state(HotkeyMode::Hold);
+        assert!(!st.handle_key(win32::VK_RCONTROL, true, true));
+        assert!(!st.handle_key(win32::VK_RCONTROL, true, false));
+        assert!(!st.handle_key(win32::VK_RCONTROL, false, false));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        assert!(st.handle_key(win32::VK_RCONTROL, true, false));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Start));
+        assert!(!st.handle_key(win32::VK_ESCAPE, true, false));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Cancel));
+        assert!(st.handle_key(win32::VK_RCONTROL, false, true));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn right_ctrl_passes_through_for_toggle_and_other_shortcuts() {
+        let (mut st, rx) = right_ctrl_state(HotkeyMode::Toggle);
+        assert!(!st.handle_key(win32::VK_RCONTROL, true, false));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Start));
+        assert!(!st.handle_key(win32::VK_RCONTROL, false, false));
+
+        st.mode = HotkeyMode::Hold;
+        st.hotkey = parse_hotkey("right ctrl+space").unwrap();
+        assert!(!st.handle_key(win32::VK_RCONTROL, true, false));
+        assert!(!st.handle_key(win32::VK_RCONTROL, false, false));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
     #[test]
     fn win_then_ctrl_never_swallows_unswallowed_win_up() {
         let (tx, rx) = mpsc::channel();
@@ -449,17 +575,18 @@ mod tests {
             pressed_at: None,
             swallowed_win: HashSet::new(),
             win_masked_for_combo: false,
+            swallowed_right_ctrl: false,
             tx,
         };
         // Press Win FIRST -> Win down passes through (not suppressed)
-        assert!(!st.handle_key(win32::VK_LWIN, true));
+        assert!(!st.handle_key(win32::VK_LWIN, true, false));
         // Press Ctrl -> starts recording
-        assert!(!st.handle_key(win32::VK_LCONTROL, true));
+        assert!(!st.handle_key(win32::VK_LCONTROL, true, false));
         assert_eq!(rx.try_recv().ok(), Some(HotkeyEvent::Start));
         // Release Win -> MUST NOT be swallowed since Win down reached OS!
-        assert!(!st.handle_key(win32::VK_LWIN, false));
+        assert!(!st.handle_key(win32::VK_LWIN, false, false));
         assert_eq!(rx.try_recv().ok(), Some(HotkeyEvent::Stop));
-        assert!(!st.handle_key(win32::VK_LCONTROL, false));
+        assert!(!st.handle_key(win32::VK_LCONTROL, false, false));
     }
 
     #[test]
@@ -475,20 +602,21 @@ mod tests {
             pressed_at: None,
             swallowed_win: HashSet::new(),
             win_masked_for_combo: false,
+            swallowed_right_ctrl: false,
             tx,
         };
-        assert!(!st.handle_key(win32::VK_LCONTROL, true));
-        assert!(st.handle_key(win32::VK_LWIN, true));
+        assert!(!st.handle_key(win32::VK_LCONTROL, true, false));
+        assert!(st.handle_key(win32::VK_LWIN, true, false));
         assert_eq!(rx.try_recv().ok(), Some(HotkeyEvent::Start));
         // Immediate release (<300ms) -> locks hands-free and swallows Win up
-        assert!(st.handle_key(win32::VK_LWIN, false));
+        assert!(st.handle_key(win32::VK_LWIN, false, false));
         assert_eq!(rx.try_recv().ok(), Some(HotkeyEvent::Lock));
-        assert!(!st.handle_key(win32::VK_LCONTROL, false));
+        assert!(!st.handle_key(win32::VK_LCONTROL, false, false));
         // While locked, standalone Win press passes through (Win+E/V still work!)
-        assert!(!st.handle_key(win32::VK_LWIN, true));
-        assert!(!st.handle_key(win32::VK_LWIN, false));
+        assert!(!st.handle_key(win32::VK_LWIN, true, false));
+        assert!(!st.handle_key(win32::VK_LWIN, false, false));
         // Esc cancels
-        assert!(!st.handle_key(win32::VK_ESCAPE, true));
+        assert!(!st.handle_key(win32::VK_ESCAPE, true, false));
         assert_eq!(rx.try_recv().ok(), Some(HotkeyEvent::Cancel));
     }
 }

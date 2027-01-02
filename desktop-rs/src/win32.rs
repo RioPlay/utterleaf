@@ -632,6 +632,7 @@ unsafe extern "system" {
     pub fn waveInUnprepareHeader(hwi: HWAVEIN, pwh: *mut WAVEHDR, cbwh: u32) -> u32;
     pub fn waveInAddBuffer(hwi: HWAVEIN, pwh: *mut WAVEHDR, cbwh: u32) -> u32;
     pub fn waveInStart(hwi: HWAVEIN) -> u32;
+    pub fn waveInStop(hwi: HWAVEIN) -> u32;
     pub fn waveInReset(hwi: HWAVEIN) -> u32;
     pub fn waveInClose(hwi: HWAVEIN) -> u32;
 }
@@ -727,12 +728,18 @@ pub fn active_monitor_work_area() -> RECT {
     }
 }
 
-/// Return `"executable.exe Window Title"` for the current foreground window.
-pub fn foreground_app_identity() -> (HWND, String) {
+// Return the foreground handle without transferring focus.
+pub fn foreground_window() -> HWND {
+    // GetForegroundWindow takes no arguments and may return null.
+    unsafe { GetForegroundWindow() }
+}
+
+/// Return `"executable.exe Window Title"` for the captured window.
+#[expect(clippy::not_unsafe_ptr_arg_deref, reason = "Win32 treats HWND as an opaque identifier, never a dereferenceable address")]
+pub fn window_app_identity(hwnd: HWND) -> String {
     unsafe {
-        let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
-            return (std::ptr::null_mut(), String::new());
+            return String::new();
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -760,13 +767,12 @@ pub fn foreground_app_identity() -> (HWND, String) {
                 title = String::from_utf16_lossy(&buf[..got as usize]);
             }
         }
-        let combined = match (exe_name.is_empty(), title.is_empty()) {
+        match (exe_name.is_empty(), title.is_empty()) {
             (false, false) => format!("{exe_name} {title}"),
             (false, true) => exe_name,
             (true, false) => title,
             (true, true) => String::new(),
-        };
-        (hwnd, combined)
+        }
     }
 }
 

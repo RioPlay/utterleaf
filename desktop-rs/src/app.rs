@@ -13,7 +13,7 @@ use crate::config::{self, Config};
 use crate::download;
 use crate::hotkey::{HotkeyEvent, HotkeyMode, HotkeyWatcher};
 use crate::inject::{self, LastDelivery};
-use crate::ort::{self, ParakeetEngine};
+use crate::ort::{self, ParakeetEngine, TranscribeResult};
 use crate::pill::{self, PillController, PillKind};
 use crate::polish::{CommandKind, PolishOptions, polish_local, prepare_delivery, replace_last_occurrence};
 use crate::settings_ui;
@@ -111,7 +111,7 @@ pub fn run_entry(args: &[String], is_cli: bool) -> i32 {
                     return 2;
                 };
                 let model_override = args.get(i + 2).map(String::as_str);
-                return run_transcribe_wav(&PathBuf::from(wav_path), model_override);
+                return crate::file_transcription::run_transcribe_wav(&PathBuf::from(wav_path), model_override);
             }
             "--bench-wav" => {
                 let Some(wav_path) = args.get(i + 1) else {
@@ -323,64 +323,6 @@ fn run_bench_wav(wav_path: &PathBuf, model: &str, trials: usize) -> i32 {
     0
 }
 
-fn run_transcribe_wav(wav_path: &PathBuf, model_override: Option<&str>) -> i32 {
-    let cfg = config::load_config();
-    let model = model_override.unwrap_or(&cfg.model);
-    let t0 = Instant::now();
-    let audio = match audio::load_wav_16k(wav_path) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Audio error: {e}");
-            return 1;
-        }
-    };
-    let engine = match ParakeetEngine::load(model, &cfg.ort_path) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("Engine error: {e}");
-            return 1;
-        }
-    };
-    let load_ms = t0.elapsed().as_millis();
-    // Run a quick warm pass + timed pass? Single pass reports cold-after-load latency truthfully!
-    let t1 = Instant::now();
-    match engine.transcribe(&audio) {
-        Ok(res) => {
-            let dec_ms = t1.elapsed().as_millis();
-            let audio_sec = audio.len() as f32 / SAMPLE_RATE as f32;
-            let rtf = if dec_ms > 0 { audio_sec / (dec_ms as f32 / 1000.0) } else { 0.0 };
-            let vocab = config::parse_vocabulary(&config::load_vocabulary_text());
-            let snippets = config::parse_snippets(&config::load_snippets_text());
-            let opts = PolishOptions {
-                vocab: &vocab,
-                snippets: &snippets,
-                text_cleanup: cfg.text_cleanup,
-                remove_fillers: cfg.remove_fillers,
-                fix_corrections: cfg.fix_corrections,
-                output_format: &cfg.output_format,
-                ..Default::default()
-            };
-            let polished = polish_local(&res.text, &opts);
-            println!(
-                "ORT v{} | model={} | load={}ms | audio={:.2}s | decode={}ms ({:.1}x RT)",
-                engine.runtime_version(),
-                engine.model_name,
-                load_ms,
-                audio_sec,
-                dec_ms,
-                rtf
-            );
-            println!("RAW     : {}", res.text);
-            println!("POLISHED: {}", polished.text);
-            0
-        }
-        Err(e) => {
-            eprintln!("Transcription error: {e}");
-            1
-        }
-    }
-}
-
 struct AppRuntime {
     cfg: Config,
     vocab: Vec<(String, String)>,
@@ -389,6 +331,9 @@ struct AppRuntime {
     stats: Arc<Mutex<RuntimeStats>>,
     recorder: Recorder,
     last_delivery: Option<LastDelivery>,
+    boundary: Option<Boundary>,
+    /// Completion of the newest stopped take. It joins the one before it.
+    finishing: Option<thread::JoinHandle<()>>,
     recording: bool,
     take_started: Instant,
     target_hwnd: usize,
@@ -400,8 +345,11 @@ struct AppRuntime {
 #[derive(Default)]
 struct LiveTakeState {
     committer: Option<StreamCommitter>,
+    /// Confirmed words waiting to be typed into the editor.
+    untyped: Vec<String>,
     live_typed_chars: usize,
     live_typed_text: String,
+    live_leading_space: bool,
     live_typing_paused: bool,
     live_typing_deferred_command: bool,
     used_stream: bool,
@@ -460,6 +408,8 @@ fn run_desktop_app(no_tray: bool) {
         engine: None,
         stats: Arc::clone(&stats),
         last_delivery: None,
+        boundary: None,
+        finishing: None,
         recording: false,
         take_started: Instant::now(),
         target_hwnd: 0,
@@ -512,8 +462,12 @@ fn run_desktop_app(no_tray: bool) {
             break;
         };
         match ev {
-            AppEvent::Hotkey(HotkeyEvent::Start) => {
-                handle_start(&runtime, &pill, &tray, &watcher, &hk_tx);
+            AppEvent::Hotkey(start @ (HotkeyEvent::Start | HotkeyEvent::StartFromTray(_))) => {
+                let hwnd = match start {
+                    HotkeyEvent::StartFromTray(target) => target as win32::HWND,
+                    _ => win32::foreground_window(),
+                };
+                handle_start(&runtime, &pill, &tray, &watcher, &hk_tx, hwnd);
             }
             AppEvent::Hotkey(HotkeyEvent::Lock) => {
                 let beep_on = runtime.lock().unwrap().cfg.beep;
@@ -527,13 +481,13 @@ fn run_desktop_app(no_tray: bool) {
                 }
             }
             AppEvent::Hotkey(HotkeyEvent::Cancel) => {
-                handle_cancel(&runtime, &pill, &tray, &watcher);
+                handle_cancel(&runtime, &pill, &tray);
             }
             AppEvent::Hotkey(HotkeyEvent::Stop) => {
-                handle_stop(&runtime, &pill, &tray, &watcher);
+                handle_stop(&runtime, &pill, &tray);
             }
-            AppEvent::Tray(TrayAction::ToggleDictation) => {
-                watcher.toggle_manual();
+            AppEvent::Tray(TrayAction::ToggleDictation(target)) => {
+                watcher.toggle_manual(target);
             }
             AppEvent::Tray(TrayAction::SetMode(m)) => {
                 let mut rt = runtime.lock().unwrap();
@@ -567,7 +521,11 @@ fn run_desktop_app(no_tray: bool) {
                 }
             }
             AppEvent::Tray(TrayAction::ForgetLast) => {
-                runtime.lock().unwrap().last_delivery = None;
+                {
+                    let mut rt = runtime.lock().unwrap();
+                    rt.last_delivery = None;
+                    rt.boundary = None;
+                }
                 if let Some(t) = &tray {
                     t.update(|v| v.has_recovery = false);
                 }
@@ -686,8 +644,9 @@ fn handle_start(
     tray: &Option<Arc<TrayController>>,
     watcher: &Arc<HotkeyWatcher>,
     hk_tx: &mpsc::Sender<HotkeyEvent>,
+    hwnd: win32::HWND,
 ) {
-    let (hwnd, app_name) = win32::foreground_app_identity();
+    let app_name = win32::window_app_identity(hwnd);
     let (
         beep_on,
         live_preview,
@@ -748,6 +707,7 @@ fn handle_start(
         let pl = Arc::clone(pill);
         let c = Arc::clone(&cancel);
         let stop_tx = hk_tx.clone();
+        let hotkey = Arc::clone(watcher);
         thread::spawn(move || {
             let mut heard_speech = false;
             let mut last_voice = Instant::now();
@@ -766,6 +726,10 @@ fn handle_start(
                         heard_speech = true;
                         last_voice = Instant::now();
                     } else if heard_speech && last_voice.elapsed() >= pause_limit {
+                        // Only a stop the hotkey did not ask for resets it.
+                        // Resetting when a stop is handled would also erase a
+                        // newer press still waiting in the queue.
+                        hotkey.notify_idle();
                         let _ = stop_tx.send(HotkeyEvent::Stop);
                         break;
                     }
@@ -784,8 +748,20 @@ fn handle_start(
         let target_hwnd = hwnd as usize;
         thread::spawn(move || {
             let mut last_decode = Instant::now();
+            // Lock order is runtime then take. Holding both keeps a stop or
+            // cancel from landing between the check and the keystrokes.
+            let type_pending = || {
+                let mut rt = rt.lock().unwrap();
+                if c.load(Ordering::Acquire) {
+                    return;
+                }
+                type_confirmed(&mut rt, &mut st.lock().unwrap(), &snippets, |chunk| {
+                    inject::type_text_live(chunk, target_hwnd)
+                });
+            };
             while !c.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(90));
+                type_pending();
                 if c.load(Ordering::Acquire) || last_decode.elapsed() < Duration::from_millis(260) {
                     continue;
                 }
@@ -821,59 +797,88 @@ fn handle_start(
                 if c.load(Ordering::Acquire) || tr.words.is_empty() {
                     continue;
                 }
-                let mut s = st.lock().unwrap();
-                if c.load(Ordering::Acquire) {
-                    break;
-                }
-                let LiveTakeState {
-                    committer,
-                    live_typed_chars,
-                    live_typed_text,
-                    live_typing_paused,
-                    live_typing_deferred_command,
-                    used_stream,
-                    fell_behind: _,
-                } = &mut *s;
-                let Some(cm) = committer.as_mut() else {
-                    continue;
-                };
-                let confirmed = cm.update(snap.start_sample, &tr.words);
-                *used_stream = true;
-                if confirmed.is_empty() {
-                    continue;
-                }
-                if live_preview {
-                    let full = cm.committed_raw_text();
-                    let tail: String = full
-                        .chars()
-                        .rev()
-                        .take(42)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect();
-                    pl.update_bars([0.3; 9], Some(&tail));
-                }
-                if live_typing && !*live_typing_paused && !*live_typing_deferred_command {
-                    let full_so_far = cm.committed_raw_text();
-                    if *live_typed_chars == 0 && looks_like_command_start(&full_so_far, &snippets) {
-                        *live_typing_deferred_command = true;
+                {
+                    let mut s = st.lock().unwrap();
+                    if c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let LiveTakeState { committer, untyped, used_stream, .. } = &mut *s;
+                    let Some(cm) = committer.as_mut() else {
+                        continue;
+                    };
+                    let confirmed = cm.update(snap.start_sample, snap.start_sample + snap.samples.len(), &tr.words);
+                    *used_stream = true;
+                    if confirmed.is_empty() {
                         continue;
                     }
-                    let needs_space = *live_typed_chars > 0 && !live_typed_text.ends_with([' ', '\n']);
-                    let chunk = cm.format_live_chunk(&confirmed, needs_space);
-                    if !chunk.is_empty() {
-                        if inject::type_text_live(&chunk, target_hwnd) {
-                            // Estimate one Backspace per scalar. Editor behavior varies.
-                            *live_typed_chars += chunk.chars().count();
-                            live_typed_text.push_str(&chunk);
-                        } else {
-                            *live_typing_paused = true;
-                        }
+                    if live_preview {
+                        let full = cm.committed_raw_text();
+                        let tail: String = full
+                            .chars()
+                            .rev()
+                            .take(42)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        pl.update_bars([0.3; 9], Some(&tail));
+                    }
+                    if live_typing {
+                        untyped.extend(confirmed);
                     }
                 }
+                type_pending();
             }
         });
+    }
+}
+
+// Type confirmed words once earlier takes have finished. Editor writes then
+// stay in take order, so a take's Backspaces only ever reach its own text.
+fn type_confirmed(
+    rt: &mut AppRuntime,
+    st: &mut LiveTakeState,
+    snippets: &HashMap<String, String>,
+    send: impl FnOnce(&str) -> bool,
+) {
+    if st.untyped.is_empty()
+        || st.live_typing_paused
+        || st.live_typing_deferred_command
+        || rt.finishing.as_ref().is_some_and(|take| !take.is_finished())
+    {
+        return;
+    }
+    let Some(cm) = st.committer.as_mut() else { return };
+    let first_chunk = st.live_typed_chars == 0;
+    if first_chunk && looks_like_command_start(&cm.committed_raw_text(), snippets) {
+        st.live_typing_deferred_command = true;
+        return;
+    }
+    let needs_space = if first_chunk {
+        needs_delivery_space(rt.boundary.as_ref(), rt.target_hwnd)
+    } else {
+        !st.live_typed_text.ends_with([' ', '\n'])
+    };
+    let chunk = cm.format_live_chunk(&std::mem::take(&mut st.untyped), needs_space);
+    if chunk.is_empty() {
+        return;
+    }
+    // Even a failed send may have changed the text before the caret.
+    if let Some(delivery) = rt.last_delivery.as_mut()
+        && delivery.target_hwnd == rt.target_hwnd
+    {
+        delivery.char_len = 0;
+    }
+    if send(&chunk) {
+        if first_chunk {
+            st.live_leading_space = needs_space;
+        }
+        // Estimate one Backspace per scalar. Editor behavior varies.
+        st.live_typed_chars += chunk.chars().count();
+        st.live_typed_text.push_str(&chunk);
+        note_write(rt, rt.target_hwnd, !chunk.ends_with([' ', '\n']));
+    } else {
+        st.live_typing_paused = true;
     }
 }
 
@@ -881,21 +886,13 @@ fn handle_cancel(
     runtime: &Arc<Mutex<AppRuntime>>,
     pill: &Arc<PillController>,
     tray: &Option<Arc<TrayController>>,
-    watcher: &Arc<HotkeyWatcher>,
 ) {
-    let beep_on = {
-        let mut rt = runtime.lock().unwrap();
-        if !rt.recording {
-            return;
-        }
-        rt.recording = false;
-        rt.stream_cancel.store(true, Ordering::Release);
-        rt.recorder.abort();
-        rt.cfg.beep
+    let cancelled = cancel_recording(&mut runtime.lock().unwrap());
+    let Some(beep_on) = cancelled else {
+        return;
     };
     beep::play(Cue::Stop, beep_on);
     pill.hide();
-    watcher.notify_idle();
     if let Some(t) = tray {
         t.update(|v| {
             v.status = TrayStatus::Ready;
@@ -904,11 +901,126 @@ fn handle_cancel(
     }
 }
 
+// Stop the recorder and streaming worker before returning the cancel cue.
+fn cancel_recording(rt: &mut AppRuntime) -> Option<bool> {
+    if !rt.recording {
+        return None;
+    }
+    rt.recording = false;
+    rt.stream_cancel.store(true, Ordering::Release);
+    rt.recorder.abort();
+    Some(rt.cfg.beep)
+}
+
+/// Silence appended for the release decode. A take that ends mid-speech often
+/// loses its last word without it: in replay, 25 of 172 release points lost a
+/// finished word, and 17 with half a second of padding.
+const FINAL_PADDING: usize = SAMPLE_RATE / 2;
+
+// Retry a failed streaming-tail decode against the complete take.
+fn decode_final_text(
+    st: &LiveTakeState,
+    audio: &[f32],
+    mut decode: impl FnMut(&[f32]) -> Result<TranscribeResult, String>,
+) -> Result<String, String> {
+    let mut decode = |samples: &[f32]| {
+        let mut padded = samples.to_vec();
+        padded.resize(samples.len() + FINAL_PADDING, 0.0);
+        decode(&padded)
+    };
+    if st.used_stream
+        && !st.fell_behind
+        && let Some(cm) = st.committer.as_ref()
+        && cm.committed_count > 0
+        && cm.decode_start_sample < audio.len()
+        && audio.len() - cm.decode_start_sample <= SAMPLE_RATE * 14
+        && let Ok(tail) = decode(&audio[cm.decode_start_sample..])
+    {
+        return Ok(cm.combine_final_raw(cm.decode_start_sample, &tail.words));
+    }
+    Ok(decode(audio)?.text)
+}
+
+/// What Utterleaf last left before the caret, for spacing the next take.
+#[derive(Clone, Copy)]
+struct Boundary {
+    target_hwnd: usize,
+    at: Instant,
+    needs_space: bool,
+}
+
+fn note_write(rt: &mut AppRuntime, target_hwnd: usize, needs_space: bool) {
+    rt.boundary = Some(Boundary { target_hwnd, at: Instant::now(), needs_space });
+}
+
+fn needs_delivery_space(boundary: Option<&Boundary>, target_hwnd: usize) -> bool {
+    boundary.is_some_and(|b| {
+        b.target_hwnd == target_hwnd && b.at.elapsed() <= Duration::from_secs(120) && b.needs_space
+    })
+}
+
+// A voice command may edit only an unexpired delivery that is still at the caret.
+fn editable_delivery(current: Option<&LastDelivery>, target_hwnd: usize) -> Option<&LastDelivery> {
+    current.filter(|d| {
+        target_hwnd != 0 && d.target_hwnd == target_hwnd && d.char_len > 0 && d.is_valid()
+    })
+}
+
+// Apply a scratch command to this take's live text, else to the prior delivery.
+fn discard_take(
+    rt: &mut AppRuntime,
+    live_typed_chars: usize,
+    live_leading_space: bool,
+    target_hwnd: usize,
+    backspace: impl FnOnce(usize, usize) -> bool,
+) -> bool {
+    let (chars, space_after) = if live_typed_chars > 0 {
+        (live_typed_chars, live_leading_space)
+    } else {
+        let Some(prev) = editable_delivery(rt.last_delivery.as_ref(), target_hwnd) else {
+            return false;
+        };
+        (prev.char_len, prev.space_before)
+    };
+    let scratched = backspace(chars, target_hwnd);
+    if scratched {
+        note_write(rt, target_hwnd, space_after);
+        if live_typed_chars == 0 {
+            rt.last_delivery = None;
+        }
+    } else if live_typed_chars == 0
+        && let Some(delivery) = rt.last_delivery.as_mut()
+    {
+        // An incomplete backspace batch can leave the original text altered.
+        delivery.char_len = 0;
+    }
+    scratched
+}
+
+// A replacement attempt does not retry input after an uncertain result.
+fn replace_delivery(
+    last_delivery: &mut Option<LastDelivery>,
+    text: String,
+    target_hwnd: usize,
+    space_before: bool,
+    delete: impl FnOnce() -> bool,
+    paste: impl FnOnce(&str) -> bool,
+) -> bool {
+    let delivered = delete() && paste(&text);
+    *last_delivery = Some(LastDelivery {
+        char_len: if delivered { text.chars().count() } else { 0 },
+        text,
+        target_hwnd: if delivered { target_hwnd } else { 0 },
+        space_before,
+        delivered_at: Instant::now(),
+    });
+    delivered
+}
+
 fn handle_stop(
     runtime: &Arc<Mutex<AppRuntime>>,
     pill: &Arc<PillController>,
     tray: &Option<Arc<TrayController>>,
-    watcher: &Arc<HotkeyWatcher>,
 ) {
     let (
         audio,
@@ -920,7 +1032,6 @@ fn handle_stop(
         target_hwnd,
         target_app,
         stream_state,
-        last_delivery,
         elapsed,
     ) = {
         let mut rt = runtime.lock().unwrap();
@@ -929,6 +1040,8 @@ fn handle_stop(
         }
         rt.recording = false;
         rt.stream_cancel.store(true, Ordering::Release);
+        // Measured before the release tail, so a stray tap is still ignored.
+        let elapsed = rt.take_started.elapsed();
         let audio = rt.recorder.stop();
         (
             audio,
@@ -940,13 +1053,11 @@ fn handle_stop(
             rt.target_hwnd,
             rt.target_app.clone(),
             Arc::clone(&rt.stream_state),
-            rt.last_delivery.clone(),
-            rt.take_started.elapsed(),
+            elapsed,
         )
     };
 
     beep::play(Cue::Stop, cfg.beep);
-    watcher.notify_idle();
 
     if audio.len() < SAMPLE_RATE / 8 || elapsed < Duration::from_millis(120) {
         pill.hide();
@@ -976,36 +1087,27 @@ fn handle_stop(
     let pl = Arc::clone(pill);
     let tr = tray.clone();
 
-    thread::spawn(move || {
+    finish_in_order(runtime, move || {
+        // A newer take owns the pill; a late result must not replace it.
+        let report = |kind, message, duration| {
+            if !superseded(&rt_ref.lock().unwrap()) {
+                pl.flash(kind, message, duration);
+            }
+        };
         let decode_t0 = Instant::now();
-        let (raw_text, live_typed_chars, live_typed_text, paused) = {
+        let (decoded, live_typed_chars, live_typed_text, live_leading_space, paused) = {
             let st = stream_state.lock().unwrap();
-            let mut raw = String::new();
-            let mut used_fast_tail = false;
-
-            if st.used_stream
-                && !st.fell_behind
-                && let Some(cm) = st.committer.as_ref()
-                && cm.committed_count > 0
-                && cm.decode_start_sample < audio.len()
-                && (audio.len() - cm.decode_start_sample) <= SAMPLE_RATE * 14
-            {
-                let tail_audio = &audio[cm.decode_start_sample..];
-                if let Ok(eng) = engine_arc.lock()
-                    && let Ok(tail_res) = eng.transcribe(tail_audio)
-                {
-                    raw = cm.combine_final_raw(cm.decode_start_sample, &tail_res.words);
-                    used_fast_tail = true;
-                }
-            }
-            if !used_fast_tail {
-                if let Ok(eng) = engine_arc.lock()
-                    && let Ok(full_res) = eng.transcribe(&audio)
-                {
-                    raw = full_res.text;
-                }
-            }
-            (raw, st.live_typed_chars, st.live_typed_text.clone(), st.live_typing_paused)
+            let decoded = decode_final_text(&st, &audio, |samples| {
+                let eng = engine_arc.lock().map_err(|_| "Speech engine unavailable")?;
+                eng.transcribe(samples)
+            });
+            (decoded, st.live_typed_chars, st.live_typed_text.clone(), st.live_leading_space, st.live_typing_paused)
+        };
+        let Ok(raw_text) = decoded else {
+            beep::play(Cue::Error, cfg.beep);
+            report(PillKind::Error, "Couldn't transcribe dictation", Duration::from_secs(2));
+            finish_tray(&tr, &rt_ref);
+            return;
         };
         let dec_ms = decode_t0.elapsed().as_millis() as u64;
         let audio_sec = audio.len() as f32 / SAMPLE_RATE as f32;
@@ -1034,11 +1136,12 @@ fn handle_stop(
                 text: text.to_owned(),
                 target_hwnd: 0,
                 char_len: 0,
+                space_before: false,
                 delivered_at: Instant::now(),
             });
             beep::play(Cue::Error, cfg.beep);
             let message = if text.is_empty() { "Check typed text" } else { "Use Copy last dictation" };
-            pl.flash(PillKind::Error, message, Duration::from_secs(2));
+            report(PillKind::Error, message, Duration::from_secs(2));
             finish_tray(&tr, &rt_ref);
         };
         if paused {
@@ -1046,116 +1149,527 @@ fn handle_stop(
             return;
         }
 
-        match &polished.command {
+        let mut rt = rt_ref.lock().unwrap();
+        let previous = editable_delivery(rt.last_delivery.as_ref(), target_hwnd);
+        let previous_space = previous.is_some_and(|d| d.space_before);
+        let replacement = match &polished.command {
             CommandKind::Discard if polished.discarded => {
-                if live_typed_chars > 0 {
-                    let _ = inject::send_backspaces(live_typed_chars, target_hwnd);
-                } else if let Some(prev) = last_delivery.as_ref().filter(|d| d.is_valid() && d.target_hwnd == target_hwnd) {
-                    let _ = inject::send_backspaces(prev.char_len, target_hwnd);
-                    rt_ref.lock().unwrap().last_delivery = None;
+                let scratched = discard_take(
+                    &mut rt,
+                    live_typed_chars,
+                    live_leading_space,
+                    target_hwnd,
+                    inject::send_backspaces,
+                );
+                drop(rt);
+                if scratched {
+                    report(PillKind::Pasted, "Scratched", Duration::from_millis(900));
+                } else {
+                    report(PillKind::Error, "Couldn't scratch dictation", Duration::from_millis(900));
                 }
-                pl.flash(PillKind::Pasted, "Scratched", Duration::from_millis(900));
                 finish_tray(&tr, &rt_ref);
                 return;
             }
-            CommandKind::ReplaceLast => {
-                if let Some(prev) = last_delivery.as_ref().filter(|d| d.is_valid() && d.target_hwnd == target_hwnd) {
-                    if inject::send_backspaces(prev.char_len, target_hwnd) {
-                        let delivered = prepare_delivery(&polished.text, &CommandKind::None, false);
-                        if inject::paste_text(&delivered, cfg.restore_clipboard) {
-                            rt_ref.lock().unwrap().last_delivery = Some(LastDelivery {
-                                char_len: delivered.chars().count(),
-                                text: delivered,
-                                target_hwnd,
-                                delivered_at: Instant::now(),
-                            });
-                            beep::play(Cue::Ok, cfg.beep);
-                            pl.flash(PillKind::Pasted, "Replaced", Duration::from_millis(900));
-                            finish_tray(&tr, &rt_ref);
-                            return;
-                        }
-                    }
-                }
-            }
+            CommandKind::ReplaceLast => previous.map(|prev| {
+                let space = prev.text.starts_with(' ');
+                let text = prepare_delivery(&polished.text, &CommandKind::None, space);
+                (prev.char_len, text, "Replaced")
+            }),
             CommandKind::CorrectLast { target, replacement } => {
-                if let Some(prev) = last_delivery.as_ref().filter(|d| d.is_valid() && d.target_hwnd == target_hwnd)
-                    && let Some(updated) = replace_last_occurrence(&prev.text, target, replacement)
-                {
-                    if inject::send_backspaces(prev.char_len, target_hwnd)
-                        && inject::paste_text(&updated, cfg.restore_clipboard)
-                    {
-                        rt_ref.lock().unwrap().last_delivery = Some(LastDelivery {
-                            char_len: updated.chars().count(),
-                            text: updated,
-                            target_hwnd,
-                            delivered_at: Instant::now(),
-                        });
-                        beep::play(Cue::Ok, cfg.beep);
-                        pl.flash(PillKind::Pasted, "Corrected", Duration::from_millis(900));
-                        finish_tray(&tr, &rt_ref);
-                        return;
-                    }
-                }
-                pl.flash(PillKind::Error, "Couldn't apply correction", Duration::from_millis(1800));
-                finish_tray(&tr, &rt_ref);
-                return;
+                let Some((prev, updated)) = previous.and_then(|prev| {
+                    replace_last_occurrence(&prev.text, target, replacement).map(|updated| (prev, updated))
+                }) else {
+                    drop(rt);
+                    report(PillKind::Error, "Couldn't apply correction", Duration::from_millis(1800));
+                    finish_tray(&tr, &rt_ref);
+                    return;
+                };
+                Some((prev.char_len, updated, "Corrected"))
             }
-            _ => {}
-        }
-
-        if polished.text.is_empty() {
-            pl.hide();
+            _ => None,
+        };
+        if let Some((chars, text, message)) = replacement {
+            let space_before = previous_space;
+            let mut deleted = false;
+            let delivered = replace_delivery(
+                &mut rt.last_delivery,
+                text,
+                target_hwnd,
+                space_before,
+                || {
+                    deleted = inject::send_backspaces(chars, target_hwnd);
+                    deleted
+                },
+                |text| inject::paste_text(text, cfg.restore_clipboard, target_hwnd),
+            );
+            if delivered {
+                let needs_space = rt.last_delivery.as_ref().is_some_and(|d| !d.text.ends_with([' ', '\n']));
+                note_write(&mut rt, target_hwnd, needs_space);
+            } else if deleted {
+                note_write(&mut rt, target_hwnd, space_before);
+            }
+            drop(rt);
+            if delivered {
+                beep::play(Cue::Ok, cfg.beep);
+                report(PillKind::Pasted, message, Duration::from_millis(900));
+            } else {
+                beep::play(Cue::Error, cfg.beep);
+                report(PillKind::Error, "Use Copy last dictation", Duration::from_secs(2));
+            }
             finish_tray(&tr, &rt_ref);
             return;
         }
 
+        if polished.text.is_empty() {
+            let newer = superseded(&rt);
+            drop(rt);
+            if !newer {
+                pl.hide();
+            }
+            finish_tray(&tr, &rt_ref);
+            return;
+        }
+
+        let space_before = if live_typed_chars > 0 {
+            live_leading_space
+        } else {
+            needs_delivery_space(rt.boundary.as_ref(), target_hwnd)
+        };
         let delivered = if live_typed_chars > 0 {
-            let final_text = polished.text.clone();
+            let final_text = prepare_delivery(&polished.text, &polished.command, live_leading_space);
             if !inject::reconcile_live(&live_typed_text, &final_text, target_hwnd) {
+                drop(rt);
                 recover(&final_text);
                 return;
             }
             final_text
         } else {
-            let same_window_recent = last_delivery
-                .as_ref()
-                .is_some_and(|d| d.is_valid() && d.target_hwnd == target_hwnd && !d.text.ends_with([' ', '\n']));
-            let out = prepare_delivery(&polished.text, &polished.command, same_window_recent);
-            let ok = inject::paste_text(&out, cfg.restore_clipboard);
+            let out = prepare_delivery(&polished.text, &polished.command, space_before);
+            let ok = inject::paste_text(&out, cfg.restore_clipboard, target_hwnd);
             if !ok {
-                let _ = inject::write_clipboard_text(&out);
-                beep::play(Cue::Error, cfg.beep);
-                pl.flash(PillKind::Error, "Copied to clipboard", Duration::from_secs(2));
-                finish_tray(&tr, &rt_ref);
+                drop(rt);
+                recover(&out);
                 return;
             }
             out
         };
 
-        rt_ref.lock().unwrap().last_delivery = Some(LastDelivery {
+        note_write(&mut rt, target_hwnd, !delivered.ends_with([' ', '\n']));
+        rt.last_delivery = Some(LastDelivery {
             char_len: delivered.chars().count(),
             text: delivered,
             target_hwnd,
+            space_before,
             delivered_at: Instant::now(),
         });
+        drop(rt);
         beep::play(Cue::Ok, cfg.beep);
-        pl.flash(PillKind::Pasted, "", Duration::from_millis(650));
+        report(PillKind::Pasted, "", Duration::from_millis(650));
         finish_tray(&tr, &rt_ref);
     });
 }
 
+// Run a stopped take's completion after every earlier one. Only the event loop
+// calls this and starts takes, so none can begin while the chain is extended.
+fn finish_in_order(runtime: &Arc<Mutex<AppRuntime>>, finish: impl FnOnce() + Send + 'static) {
+    let earlier = runtime.lock().unwrap().finishing.take();
+    let take = thread::spawn(move || {
+        if let Some(earlier) = earlier {
+            let _ = earlier.join();
+        }
+        finish();
+    });
+    runtime.lock().unwrap().finishing = Some(take);
+}
+
+// Called from a completion: a newer take is recording or still waiting.
+fn superseded(rt: &AppRuntime) -> bool {
+    rt.recording
+        || rt.finishing.as_ref().is_some_and(|take| take.thread().id() != thread::current().id())
+}
+
 fn finish_tray(tray: &Option<Arc<TrayController>>, runtime: &Arc<Mutex<AppRuntime>>) {
-    let has_rec = runtime
-        .lock()
-        .unwrap()
-        .last_delivery
-        .as_ref()
-        .is_some_and(LastDelivery::is_valid);
+    let (has_rec, newer) = {
+        let rt = runtime.lock().unwrap();
+        (rt.last_delivery.as_ref().is_some_and(LastDelivery::is_valid), superseded(&rt))
+    };
     if let Some(t) = tray {
         t.update(|v| {
-            v.status = TrayStatus::Ready;
-            v.tooltip = "Utterleaf (Rust) · Ready".to_string();
+            if !newer {
+                v.status = TrayStatus::Ready;
+                v.tooltip = "Utterleaf (Rust) · Ready".to_string();
+            }
             v.has_recovery = has_rec;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ort::TimedWord;
+
+    fn previous_delivery() -> LastDelivery {
+        LastDelivery {
+            text: "Previous take.".into(),
+            target_hwnd: 42,
+            char_len: 14,
+            space_before: false,
+            delivered_at: Instant::now(),
+        }
+    }
+
+    fn recording_runtime() -> AppRuntime {
+        AppRuntime {
+            cfg: Config::default(),
+            vocab: Vec::new(),
+            snippets: HashMap::new(),
+            engine: None,
+            stats: Arc::default(),
+            recorder: Recorder::new(String::new()),
+            last_delivery: Some(previous_delivery()),
+            boundary: Some(Boundary { target_hwnd: 42, at: Instant::now(), needs_space: true }),
+            finishing: None,
+            recording: true,
+            take_started: Instant::now(),
+            target_hwnd: 42,
+            target_app: String::new(),
+            stream_cancel: Arc::default(),
+            stream_state: Arc::default(),
+        }
+    }
+
+    fn take_with(words: &[&str]) -> LiveTakeState {
+        LiveTakeState {
+            committer: Some(StreamCommitter::new()),
+            untyped: words.iter().map(|w| w.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn type_into(rt: &mut AppRuntime, st: &mut LiveTakeState, editor: &mut String) {
+        type_confirmed(rt, st, &HashMap::new(), |chunk| {
+            editor.push_str(chunk);
+            true
+        });
+    }
+
+    #[test]
+    fn failed_replacement_keeps_revised_text_copy_only() {
+        for deleted in [false, true] {
+            let mut receipt = Some(previous_delivery());
+            assert!(!replace_delivery(
+                &mut receipt,
+                "Revised text.".into(),
+                42,
+                false,
+                || deleted,
+                |text| {
+                    assert!(deleted, "never paste after a failed delete");
+                    assert_eq!(text, "Revised text.");
+                    false
+                },
+            ));
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.text, "Revised text.");
+            assert_eq!(receipt.char_len, 0);
+            assert_eq!(receipt.target_hwnd, 0);
+            assert!(receipt.is_valid());
+        }
+
+        let mut receipt = Some(previous_delivery());
+        assert!(replace_delivery(
+            &mut receipt,
+            "Revised text.".into(),
+            42,
+            false,
+            || true,
+            |_| true,
+        ));
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.char_len, 13);
+        assert_eq!(receipt.target_hwnd, 42);
+    }
+
+    #[test]
+    fn newer_take_waits_for_the_older_one_before_typing() {
+        let mut rt = recording_runtime();
+        let mut editor = previous_delivery().text;
+        let (finish, finished) = mpsc::channel::<()>();
+        rt.finishing = Some(thread::spawn(move || {
+            let _ = finished.recv();
+        }));
+        let mut newer = take_with(&["newer"]);
+        type_into(&mut rt, &mut newer, &mut editor);
+        assert_eq!(editor, "Previous take.");
+        assert!(editable_delivery(rt.last_delivery.as_ref(), 42).is_some());
+
+        // The older take's scratch still finds only its own text at the caret.
+        assert!(discard_take(&mut rt, 0, false, 42, |chars, _| {
+            editor.truncate(editor.len() - chars);
+            true
+        }));
+        assert_eq!(editor, "");
+
+        finish.send(()).unwrap();
+        while !rt.finishing.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        newer.untyped.push("words".into());
+        type_into(&mut rt, &mut newer, &mut editor);
+        assert_eq!(editor, "Newer words");
+        assert!(newer.untyped.is_empty());
+    }
+
+    #[test]
+    fn later_completion_runs_only_after_the_earlier_one() {
+        let rt = Arc::new(Mutex::new(recording_runtime()));
+        let (release, held) = mpsc::channel::<()>();
+        let (ran, order) = mpsc::channel::<u8>();
+        let first = ran.clone();
+        finish_in_order(&rt, move || {
+            let _ = held.recv();
+            first.send(1).unwrap();
+        });
+        finish_in_order(&rt, move || ran.send(2).unwrap());
+        // Bounded wait for something that must not happen.
+        assert!(order.recv_timeout(Duration::from_millis(100)).is_err());
+        release.send(()).unwrap();
+        assert_eq!(order.iter().take(2).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn live_chunks_keep_space_and_retire_the_prior_receipt() {
+        let mut rt = recording_runtime();
+        let mut st = take_with(&["second"]);
+        let mut editor = previous_delivery().text;
+        type_into(&mut rt, &mut st, &mut editor);
+        st.untyped.push("take".into());
+        type_into(&mut rt, &mut st, &mut editor);
+        assert_eq!(editor, "Previous take. Second take");
+        assert_eq!(st.live_typed_chars, " Second take".len());
+        assert!(st.live_leading_space);
+        assert!(editable_delivery(rt.last_delivery.as_ref(), 42).is_none());
+        assert_eq!(rt.last_delivery.as_ref().unwrap().text, "Previous take.");
+
+        // Another window neither inherits the space nor retires the receipt.
+        let mut rt = recording_runtime();
+        rt.target_hwnd = 24;
+        let mut other = String::new();
+        type_into(&mut rt, &mut take_with(&["second"]), &mut other);
+        assert_eq!(other, "Second");
+        assert!(editable_delivery(rt.last_delivery.as_ref(), 42).is_some());
+    }
+
+    #[test]
+    fn failed_live_send_pauses_and_retires_the_prior_receipt() {
+        let mut rt = recording_runtime();
+        let mut st = take_with(&["second"]);
+        type_confirmed(&mut rt, &mut st, &HashMap::new(), |_| false);
+        assert!(st.live_typing_paused);
+        assert!(editable_delivery(rt.last_delivery.as_ref(), 42).is_none());
+        assert!(needs_delivery_space(rt.boundary.as_ref(), 42));
+    }
+
+    #[test]
+    fn spoken_command_is_not_typed() {
+        let mut rt = recording_runtime();
+        let mut st = take_with(&[]);
+        let cm = st.committer.as_mut().unwrap();
+        let words = [
+            TimedWord { word: "scratch".into(), start: 0.0, end: 0.4 },
+            TimedWord { word: "that".into(), start: 0.5, end: 0.8 },
+            TimedWord { word: "now".into(), start: 0.9, end: 1.2 },
+        ];
+        cm.update(0, 2 * SAMPLE_RATE, &words);
+        st.untyped = cm.update(0, 2 * SAMPLE_RATE, &words);
+        type_confirmed(&mut rt, &mut st, &HashMap::new(), |_| panic!("typed a command"));
+        assert!(editable_delivery(rt.last_delivery.as_ref(), 42).is_some());
+    }
+
+    #[test]
+    fn scratching_restores_the_spacing_before_the_removed_text() {
+        // This take's live text: the space it added goes back to being needed.
+        let mut rt = recording_runtime();
+        rt.boundary = None;
+        assert!(discard_take(&mut rt, 12, true, 42, |chars, hwnd| {
+            assert_eq!((chars, hwnd), (12, 42));
+            true
+        }));
+        assert!(needs_delivery_space(rt.boundary.as_ref(), 42));
+
+        // A newline delivery added no space, but the text before it still wants one.
+        let mut rt = recording_runtime();
+        rt.boundary = None;
+        rt.last_delivery = Some(LastDelivery {
+            text: "\n".into(),
+            char_len: 1,
+            space_before: true,
+            ..previous_delivery()
+        });
+        assert!(discard_take(&mut rt, 0, false, 42, |chars, _| chars == 1));
+        assert!(needs_delivery_space(rt.boundary.as_ref(), 42));
+
+        // A first delivery leaves none to add, and can be scratched only once.
+        let mut rt = recording_runtime();
+        assert!(discard_take(&mut rt, 0, false, 42, |chars, _| chars == 14));
+        assert!(!needs_delivery_space(rt.boundary.as_ref(), 42));
+        assert!(!discard_take(&mut rt, 0, false, 42, |_, _| panic!("already discarded")));
+    }
+
+    #[test]
+    fn failed_backspace_keeps_spacing_and_is_not_retried() {
+        let mut rt = recording_runtime();
+        assert!(!discard_take(&mut rt, 0, false, 42, |_, _| false));
+        assert!(needs_delivery_space(rt.boundary.as_ref(), 42));
+        assert!(editable_delivery(rt.last_delivery.as_ref(), 42).is_none());
+        assert!(!discard_take(&mut rt, 0, false, 42, |_, _| panic!("retried")));
+    }
+
+    #[test]
+    fn failed_tail_retries_full_take_and_later_take_can_decode() {
+        let mut committer = StreamCommitter::new();
+        let words = [
+            TimedWord { word: "Hello.".into(), start: 0.5, end: 1.0 },
+            TimedWord { word: "again".into(), start: 1.1, end: 1.5 },
+        ];
+        committer.update(0, 2 * SAMPLE_RATE, &words);
+        committer.update(0, 2 * SAMPLE_RATE, &words);
+        let tail_start = committer.decode_start_sample;
+        assert!(tail_start > 0);
+        let st = LiveTakeState {
+            committer: Some(committer),
+            used_stream: true,
+            ..Default::default()
+        };
+        let audio = vec![0.0; 2 * SAMPLE_RATE];
+        let tail = decode_final_text(&st, &audio, |samples| {
+            assert_eq!(samples.len(), audio.len() - tail_start + FINAL_PADDING);
+            Ok(TranscribeResult::default())
+        });
+        assert_eq!(tail.unwrap(), "Hello.");
+
+        let mut attempts = Vec::new();
+        let error = decode_final_text(&st, &audio, |samples| {
+            attempts.push(samples.len());
+            Err("injected decoder error".into())
+        });
+        let tried = [audio.len() - tail_start + FINAL_PADDING, audio.len() + FINAL_PADDING];
+        assert_eq!(attempts, tried);
+        assert_eq!(error.unwrap_err(), "injected decoder error");
+
+        let mut attempts = Vec::new();
+        let recovered = decode_final_text(&st, &audio, |samples| {
+            attempts.push(samples.len());
+            if attempts.len() == 1 {
+                return Err("injected tail error".into());
+            }
+            Ok(TranscribeResult { text: "Full take.".into(), words: Vec::new() })
+        });
+        let tried = [audio.len() - tail_start + FINAL_PADDING, audio.len() + FINAL_PADDING];
+        assert_eq!(attempts, tried);
+        assert_eq!(recovered.unwrap(), "Full take.");
+
+        let recovered = decode_final_text(&LiveTakeState::default(), &audio, |_| {
+            Ok(TranscribeResult { text: "Next take.".into(), words: Vec::new() })
+        });
+        assert_eq!(recovered.unwrap(), "Next take.");
+    }
+
+    #[test]
+    fn successful_silence_returns_empty_text() {
+        let audio = vec![0.0; SAMPLE_RATE];
+        let quiet = decode_final_text(&LiveTakeState::default(), &audio, |_| {
+            Ok(TranscribeResult::default())
+        });
+        assert_eq!(quiet.unwrap(), "");
+    }
+
+    // Replay a recording through the live path and compare with one full decode.
+    // UTTERLEAF_REPLAY_WAV="a.wav;b.wav" cargo test --release --lib replay -- --ignored --nocapture
+    // UTTERLEAF_REPLAY_ORT names onnxruntime.dll when the test binary cannot find it.
+    #[test]
+    #[ignore = "needs an installed model and UTTERLEAF_REPLAY_WAV"]
+    fn replay_recordings_through_live_typing() {
+        let paths = std::env::var("UTTERLEAF_REPLAY_WAV").expect("set UTTERLEAF_REPLAY_WAV");
+        let model = std::env::var("UTTERLEAF_REPLAY_MODEL").unwrap_or_else(|_| "parakeet-v3".into());
+        let ort_path = std::env::var("UTTERLEAF_REPLAY_ORT").unwrap_or_else(|_| config::load_config().ort_path);
+        let engine = ParakeetEngine::load(&model, &ort_path).unwrap();
+        let words = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect()
+        };
+        for path in paths.split(';') {
+            let audio = audio::load_wav_16k(&PathBuf::from(path)).unwrap();
+            let full = engine.transcribe(&audio).unwrap().text;
+            let mut rt = recording_runtime();
+            rt.boundary = None;
+            let reference = engine.transcribe(&audio).unwrap().words;
+            let (mut lost, mut cuts) = (0usize, 0usize);
+            let mut st = take_with(&[]);
+            let (mut editor, mut first_word_sec, mut behind) = (String::new(), None, 0);
+            let step = SAMPLE_RATE * 35 / 100;
+            for end in (step..audio.len()).step_by(step) {
+                let anchor = st.committer.as_ref().unwrap().decode_start_sample;
+                let start = anchor.max(end.saturating_sub(10 * SAMPLE_RATE));
+                if start > anchor {
+                    st.fell_behind = true;
+                    behind += 1;
+                }
+                if end - start < SAMPLE_RATE / 2 {
+                    continue;
+                }
+                let tr = engine.transcribe(&audio[start..end]).unwrap();
+                if tr.words.is_empty() {
+                    continue;
+                }
+                let confirmed = st.committer.as_mut().unwrap().update(start, end, &tr.words);
+                st.used_stream = true;
+                st.untyped.extend(confirmed);
+                type_into(&mut rt, &mut st, &mut editor);
+                // Release here: which of the last words already spoken are missing?
+                if std::env::var_os("UTTERLEAF_REPLAY_CUTS").is_some() {
+                    let spoken: Vec<String> = reference
+                        .iter()
+                        .filter(|w| w.end + 0.1 <= end as f32 / SAMPLE_RATE as f32)
+                        .flat_map(|w| words(&w.word))
+                        .collect();
+                    let text = decode_final_text(&st, &audio[..end], |x| engine.transcribe(x));
+                    let got = words(&text.unwrap());
+                    let near = &got[got.len().saturating_sub(7)..];
+                    let last = &spoken[spoken.len().saturating_sub(3)..];
+                    lost += last.iter().filter(|w| !near.contains(w)).count();
+                    cuts += 1;
+                }
+                if first_word_sec.is_none() && !editor.is_empty() {
+                    first_word_sec = Some(end as f32 / SAMPLE_RATE as f32);
+                }
+            }
+            let t0 = Instant::now();
+            let last = decode_final_text(&st, &audio, |samples| engine.transcribe(samples)).unwrap();
+            let release_ms = t0.elapsed().as_millis();
+            let shared = editor.chars().zip(last.chars()).take_while(|(a, b)| a == b).count();
+            println!(
+                "\n== {path}\n{:.1}s audio | first live text {first_word_sec:?}s | release decode {release_ms}ms | skipped windows {behind}\n\
+                 words: full {} final {} | release rewrites {} of {} typed chars",
+                audio.len() as f32 / SAMPLE_RATE as f32,
+                words(&full).len(),
+                words(&last).len(),
+                editor.chars().count() - shared,
+                editor.chars().count(),
+            );
+            if cuts > 0 {
+                println!("released at {cuts} points: {lost} finished words missing");
+            }
+            println!("LIVE : {editor}");
+            if words(&full) != words(&last) || editor.chars().count() != shared {
+                println!("RELEASE: {last}");
+            }
+            if words(&full) != words(&last) {
+                println!("FULL : {full}\nFINAL: {last}");
+            }
+        }
     }
 }

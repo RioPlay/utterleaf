@@ -1,5 +1,5 @@
-//! Native Win32 system tray icon (`Shell_NotifyIconW`) with procedurally drawn
-//! anti-aliased Utterleaf leaf icons and zero-dependency context menu.
+//! Native Win32 system tray icon (`Shell_NotifyIconW`) with the shared Utterleaf
+//! artwork and a zero-dependency context menu.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -55,7 +55,7 @@ pub enum TrayStatus {
 
 #[derive(Clone, Debug)]
 pub enum TrayAction {
-    ToggleDictation,
+    ToggleDictation(Option<usize>),
     SetMode(&'static str),
     ToggleLiveTyping,
     CopyLast,
@@ -136,63 +136,41 @@ impl Drop for TrayController {
     }
 }
 
-/// Procedurally render a crisp 32x32 anti-aliased Utterleaf leaf HICON for a given accent color.
-pub fn create_leaf_icon(accent: (u8, u8, u8)) -> HICON {
-    let size = 32i32;
-    let Some(mut surf) = Surface::new(size, size) else {
+/// Load a tray-size icon from the shared artwork. The caller owns the handle.
+pub fn create_brand_icon(status: TrayStatus) -> HICON {
+    const SIZE: i32 = 32;
+    const PIXEL_BYTES: usize = 32 * 32 * 4;
+    let pixels: &[u8; PIXEL_BYTES] = match status {
+        TrayStatus::Ready => include_bytes!("../artwork/ready.bgra"),
+        TrayStatus::Listening => include_bytes!("../artwork/listening.bgra"),
+        TrayStatus::Locked => include_bytes!("../artwork/locked.bgra"),
+        TrayStatus::Processing => include_bytes!("../artwork/processing.bgra"),
+        TrayStatus::Error => include_bytes!("../artwork/error.bgra"),
+    };
+    let Some(mut surface) = Surface::new(SIZE, SIZE) else {
         return std::ptr::null_mut();
     };
-    surf.clear(0);
-    // Dark rounded obsidian badge + glowing emerald/state leaf silhouette
-    surf.fill_round_rect(1.0, 1.0, 30.0, 30.0, 9.0, (14, 21, 25, 255), Some((accent.0, accent.1, accent.2, 160)), 1.4);
-
-    // Parametric stylized leaf inside the badge
-    let pix = surf.pixels_mut();
-    for py in 4..28 {
-        for px in 4..28 {
-            // Rotate coordinates 45 deg for classic leaf tilt
-            let ux = (px as f32 - 16.0) / 11.0;
-            let uy = (py as f32 - 16.0) / 11.0;
-            let rx = (ux + uy) * std::f32::consts::FRAC_1_SQRT_2;
-            let ry = (-ux + uy) * std::f32::consts::FRAC_1_SQRT_2;
-            // Vesica piscis leaf shape: |ry| <= 0.62 * (1 - rx^2)
-            let edge = 0.62 * (1.0 - rx * rx) - ry.abs();
-            if rx.abs() <= 1.0 && edge > -0.08 {
-                let cov = ((edge + 0.06) * 8.0).clamp(0.0, 1.0);
-                // Subtle central leaf vein cutout
-                let vein = if rx > -0.65 && rx < 0.78 && ry.abs() < 0.08 { 0.45 } else { 1.0 };
-                let a = (cov * 255.0) as u8;
-                let r = ((accent.0 as f32) * vein) as u8;
-                let g = ((accent.1 as f32) * vein) as u8;
-                let b = ((accent.2 as f32) * vein) as u8;
-                // Alpha blend onto dark badge
-                let idx = (py * size + px) as usize;
-                let dst = pix[idx];
-                let dr = (dst >> 16) & 0xFF;
-                let dg = (dst >> 8) & 0xFF;
-                let db = dst & 0xFF;
-                let sa = a as u32;
-                let inv = 255 - sa;
-                let nr = (r as u32 * sa + dr * inv + 127) / 255;
-                let ng = (g as u32 * sa + dg * inv + 127) / 255;
-                let nb = (b as u32 * sa + db * inv + 127) / 255;
-                pix[idx] = (255u32 << 24) | (nr << 16) | (ng << 8) | nb;
-            }
-        }
+    for (pixel, bytes) in surface.pixels_mut().iter_mut().zip(pixels.as_chunks::<4>().0) {
+        *pixel = u32::from_le_bytes(*bytes);
     }
 
+    // The mask has 32 bits per row. The color bitmap carries premultiplied alpha.
+    let mask_bytes = [0u8; 128];
+    // The bitmaps remain valid until CreateIconIndirect has copied them.
     unsafe {
-        let mask_bytes = vec![0u8; ((size * size) / 8) as usize];
-        let hbm_mask = win32::CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr() as *const _);
-        let ii = win32::ICONINFO {
+        let mask = win32::CreateBitmap(SIZE, SIZE, 1, 1, mask_bytes.as_ptr().cast());
+        if mask.is_null() {
+            return std::ptr::null_mut();
+        }
+        let info = win32::ICONINFO {
             f_icon: 1,
             x_hotspot: 0,
             y_hotspot: 0,
-            hbm_mask,
-            hbm_color: surf.hbm,
+            hbm_mask: mask,
+            hbm_color: surface.hbm,
         };
-        let icon = win32::CreateIconIndirect(&ii);
-        win32::DeleteObject(hbm_mask);
+        let icon = win32::CreateIconIndirect(&info);
+        win32::DeleteObject(mask);
         icon
     }
 }
@@ -278,6 +256,9 @@ impl TrayWindowState {
 
             let mut pt = POINT::default();
             win32::GetCursorPos(&mut pt);
+            // The popup makes its hidden owner foreground. Keep the editor
+            // that was active before transferring focus to the menu.
+            let foreground = win32::GetForegroundWindow();
             win32::SetForegroundWindow(hwnd);
             let cmd = win32::TrackPopupMenu(
                 menu,
@@ -291,7 +272,13 @@ impl TrayWindowState {
             win32::DestroyMenu(menu);
 
             let action = match cmd {
-                CMD_TOGGLE_DICTATION => Some(TrayAction::ToggleDictation),
+                CMD_TOGGLE_DICTATION => {
+                    let target = if foreground == hwnd { std::ptr::null_mut() } else { foreground };
+                    if !target.is_null() && win32::GetForegroundWindow() == hwnd {
+                        win32::SetForegroundWindow(target);
+                    }
+                    Some(TrayAction::ToggleDictation(Some(target as usize)))
+                },
                 CMD_MODE_HOLD => Some(TrayAction::SetMode("hold")),
                 CMD_MODE_HYBRID => Some(TrayAction::SetMode("hybrid")),
                 CMD_MODE_TOGGLE => Some(TrayAction::SetMode("toggle")),
@@ -334,7 +321,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_TRAY_IPC_CMD => {
                 let action = match wparam {
-                    IPC_TOGGLE => Some(TrayAction::ToggleDictation),
+                    IPC_TOGGLE => Some(TrayAction::ToggleDictation(None)),
                     IPC_SETTINGS => Some(TrayAction::OpenSettings),
                     IPC_COPY_LAST => Some(TrayAction::CopyLast),
                     IPC_FORGET_LAST => Some(TrayAction::ForgetLast),
@@ -414,11 +401,11 @@ fn tray_thread(
             return;
         }
         let icons = [
-            create_leaf_icon((57, 217, 138)),  // Ready emerald
-            create_leaf_icon((248, 113, 113)), // Listening coral
-            create_leaf_icon((45, 212, 191)),  // Locked teal
-            create_leaf_icon((245, 158, 11)),  // Processing amber
-            create_leaf_icon((148, 163, 184)), // Error/muted slate
+            create_brand_icon(TrayStatus::Ready),
+            create_brand_icon(TrayStatus::Listening),
+            create_brand_icon(TrayStatus::Locked),
+            create_brand_icon(TrayStatus::Processing),
+            create_brand_icon(TrayStatus::Error),
         ];
         let mut state = Box::new(TrayWindowState {
             view,

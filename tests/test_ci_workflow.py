@@ -125,3 +125,18 @@ def test_release_publisher_requires_the_current_successful_main_build() -> None:
     assert "z.testzip() is None" in workflow
     assert "tar -tzf Utterleaf-macos-arm64.tar.gz" in workflow
     assert "tar -tzf Utterleaf-linux-x64.tar.gz" in workflow
+
+
+def test_release_includes_the_tested_rust_linux_app() -> None:
+    workflows = ROOT / ".github" / "workflows"
+    publish = (workflows / "publish-release.yml").read_text(encoding="utf-8")
+    job = (workflows / "build.yml").read_text(encoding="utf-8").split("\n  linux-rust:", 1)[1]
+
+    assert "name: linux-rust (ubuntu-24.04)" in job
+    assert '"linux-rust (ubuntu-24.04)"' in publish
+    assert "name: Utterleaf-rs-Linux" in job and "pattern: Utterleaf-*" in publish
+    assert job.index("cargo test") < job.index("build-linux.sh") < job.index("upload-artifact@")
+    assert "--features linux-settings" in job
+    for needed in ("sha256sum", "release-assets/Utterleaf-rs-linux-x64.tar.gz",
+                   "Utterleaf-linux-x64/utterleaf-settings"):
+        assert needed in publish

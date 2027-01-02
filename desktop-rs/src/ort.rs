@@ -1,17 +1,19 @@
 //! Zero-crate dynamic ONNX Runtime C-API bridge + Parakeet TDT v2/v3 speech engine.
 //!
-//! Loads `onnxruntime.dll` at runtime via `LoadLibraryW` + `OrtGetApiBase()->GetApi(17)`
+//! Loads the native ONNX Runtime library with `OrtGetApiBase()->GetApi(17)`
 //! using the immutable v1.0–v1.17 `OrtApi` vtable slots (0..=100), then runs the exact
 //! three-stage NeMo Conformer TDT pipeline:
 //!   1. `nemo128.onnx`                  (waveforms -> 128-bin mel features)
 //!   2. `encoder-model.int8.onnx`       (mel features -> 1024-dim acoustic frames @ 80ms)
 //!   3. `decoder_joint-model.int8.onnx` (stateful 2-layer LSTM greedy TDT loop -> tokens + timestamps)
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 
-use crate::audio::SAMPLE_RATE;
+use crate::wav::SAMPLE_RATE;
 use crate::config;
+#[cfg(windows)]
 use crate::win32;
 
 const ORT_API_VERSION: u32 = 17;
@@ -31,6 +33,7 @@ const MAX_TOKENS_PER_STEP: usize = 10;
 // Exact immutable OrtApi vtable slot indices (verified against onnxruntime_c_api.h).
 const SLOT_GET_ERROR_MESSAGE: usize = 2;
 const SLOT_CREATE_ENV: usize = 3;
+#[cfg(windows)]
 const SLOT_CREATE_SESSION: usize = 7;
 const SLOT_RUN: usize = 9;
 const SLOT_CREATE_SESSION_OPTIONS: usize = 10;
@@ -131,6 +134,7 @@ fn config_compatible(dir: &Path) -> bool {
 }
 
 /// Locate `onnxruntime.dll` locally (exe folder, appdata runtime, env override, or dev venv).
+#[cfg(windows)]
 pub fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
     if !configured_path.trim().is_empty() {
         let p = PathBuf::from(configured_path.trim());
@@ -178,8 +182,117 @@ pub fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
+fn find_onnxruntime_dll(configured_path: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const LIBRARY: &str = "libonnxruntime.dylib";
+    #[cfg(not(target_os = "macos"))]
+    const LIBRARY: &str = "libonnxruntime.so";
+
+    let explicit = [
+        #[cfg(target_os = "macos")]
+        std::env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?;
+            (dir.file_name()? == "MacOS").then(|| dir.join("../Frameworks").join(LIBRARY))
+        }),
+        std::env::var_os("UTTERLEAF_ORT_LIBRARY").map(PathBuf::from),
+        (!configured_path.is_empty()).then(|| PathBuf::from(configured_path)),
+        std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(LIBRARY))),
+    ];
+    explicit.into_iter().flatten().find(|path| {
+        #[cfg(target_os = "macos")]
+        if !path.is_absolute() { return false; }
+        path.is_file()
+    })
+}
+
+#[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "dl"))]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+    fn dlerror() -> *const c_char;
+}
+
+#[cfg(windows)]
+type OrtPathChar = u16;
+
+/// Owns the native library for the entire lifetime of its ORT function table.
+struct RuntimeLibrary(*mut c_void);
+
+impl RuntimeLibrary {
+    fn open(path: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            let wide = win32::to_wide(&path.to_string_lossy());
+            // The wide path is NUL-terminated and lives through the call.
+            let handle = unsafe { win32::LoadLibraryW(wide.as_ptr()) };
+            if handle.is_null() {
+                // Capture the thread's error from the failed load.
+                return Err(format!("Could not load ONNX Runtime (Win32 error {}).", unsafe {
+                    win32::GetLastError()
+                }));
+            }
+            Ok(Self(handle))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let absolute = path.canonicalize().map_err(|error| format!("ONNX Runtime path: {error}"))?;
+            let path = CString::new(absolute.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+            const RTLD_NOW: i32 = 2;
+            // An explicitly resolved absolute path prevents a library-name search.
+            let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+            if handle.is_null() {
+                // dlerror's string is copied before any other dynamic-loader call.
+                let error = unsafe {
+                    let message = dlerror();
+                    if message.is_null() {
+                        "unknown loader error".into()
+                    } else {
+                        CStr::from_ptr(message).to_string_lossy().into_owned()
+                    }
+                };
+                return Err(format!("Could not load ONNX Runtime: {error}"));
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    fn api_base(&self) -> *const c_void {
+        // The handle is live, and the symbol name has static NUL-terminated storage.
+        unsafe {
+            #[cfg(windows)]
+            return win32::GetProcAddress(self.0, c"OrtGetApiBase".as_ptr().cast()).cast();
+            #[cfg(unix)]
+            return dlsym(self.0, c"OrtGetApiBase".as_ptr());
+        }
+    }
+}
+
+impl Drop for RuntimeLibrary {
+    fn drop(&mut self) {
+        // Successful open transfers ownership into this unique handle.
+        unsafe {
+            #[cfg(windows)]
+            win32::FreeLibrary(self.0);
+            #[cfg(unix)]
+            dlclose(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn runtime_version() -> Result<String, String> {
+    let path = find_onnxruntime_dll(&config::load_config().ort_path)
+        .ok_or("ONNX Runtime library missing. Set UTTERLEAF_ORT_LIBRARY to the local runtime library.")?;
+    Ok(OrtApiTable::load(&path)?.version)
+}
+
 struct OrtApiTable {
-    _dll: win32::HMODULE,
+    _library: RuntimeLibrary,
     vtable: *const *const c_void,
     version: String,
 }
@@ -189,40 +302,28 @@ unsafe impl Sync for OrtApiTable {}
 
 impl OrtApiTable {
     fn load(dll_path: &Path) -> Result<Self, String> {
+        let library = RuntimeLibrary::open(dll_path)?;
+        let sym = library.api_base();
+        if sym.is_null() {
+            return Err("ONNX Runtime is missing OrtGetApiBase.".into());
+        }
+        // The symbol is the documented ORT entry point, and the library stays loaded.
         unsafe {
-            let wide = win32::to_wide(&dll_path.to_string_lossy());
-            let dll = win32::LoadLibraryW(wide.as_ptr());
-            if dll.is_null() {
-                return Err(format!(
-                    "Could not load onnxruntime.dll (Win32 error {}).",
-                    win32::GetLastError()
-                ));
-            }
-            let sym = win32::GetProcAddress(dll, b"OrtGetApiBase\0".as_ptr());
-            if sym.is_null() {
-                win32::FreeLibrary(dll);
-                return Err("onnxruntime.dll is missing OrtGetApiBase.".to_string());
-            }
             let get_base: unsafe extern "system" fn() -> *const OrtApiBase = std::mem::transmute(sym);
-            let base = get_base();
-            if base.is_null() {
-                win32::FreeLibrary(dll);
-                return Err("OrtGetApiBase returned null.".to_string());
-            }
-            let ver_ptr = ((*base).get_version_string)();
+            let base = get_base().as_ref().ok_or("OrtGetApiBase returned null.")?;
+            let ver_ptr = (base.get_version_string)();
             let version = if ver_ptr.is_null() {
                 "unknown".to_string()
             } else {
                 CStr::from_ptr(ver_ptr).to_string_lossy().into_owned()
             };
-            let vtable = ((*base).get_api)(ORT_API_VERSION);
+            let vtable = (base.get_api)(ORT_API_VERSION);
             if vtable.is_null() {
-                win32::FreeLibrary(dll);
                 return Err(format!(
-                    "onnxruntime.dll {version} does not support C API v{ORT_API_VERSION}."
+                    "ONNX Runtime {version} does not support C API v{ORT_API_VERSION}."
                 ));
             }
-            Ok(Self { _dll: dll, vtable, version })
+            Ok(Self { _library: library, vtable, version })
         }
     }
 
@@ -286,13 +387,29 @@ impl OrtApiTable {
         }
     }
 
+    // Keep verified bytes alive through CreateSessionFromArray. Reopening the
+    // model by path here would let a file swap bypass verification.
+    #[cfg(unix)]
+    unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
+        let bytes = crate::verified_model::read(path)?;
+        let mut session = std::ptr::null_mut();
+        // ORT v17, slot 8. The default session options copy model data.
+        unsafe {
+            let create: unsafe extern "system" fn(OrtEnvPtr, *const c_void, usize, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
+                std::mem::transmute(self.slot(8));
+            self.check(create(env, bytes.as_ptr().cast(), bytes.len(), opts, &mut session))?;
+        }
+        Ok(session)
+    }
+
+    #[cfg(windows)]
     unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
         unsafe {
-            let f: unsafe extern "system" fn(OrtEnvPtr, *const u16, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
+            let f: unsafe extern "system" fn(OrtEnvPtr, *const OrtPathChar, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
                 std::mem::transmute(self.slot(SLOT_CREATE_SESSION));
-            let wide = win32::to_wide(&path.to_string_lossy());
+            let native_path = win32::to_wide(&path.to_string_lossy());
             let mut sess = std::ptr::null_mut();
-            self.check(f(env, wide.as_ptr(), opts, &mut sess))?;
+            self.check(f(env, native_path.as_ptr(), opts, &mut sess))?;
             Ok(sess)
         }
     }
@@ -484,16 +601,6 @@ impl OrtApiTable {
     }
 }
 
-impl Drop for OrtApiTable {
-    fn drop(&mut self) {
-        unsafe {
-            if !self._dll.is_null() {
-                win32::FreeLibrary(self._dll);
-            }
-        }
-    }
-}
-
 pub struct ParakeetEngine {
     api: OrtApiTable,
     env: OrtEnvPtr,
@@ -511,30 +618,48 @@ pub struct ParakeetEngine {
 
 unsafe impl Send for ParakeetEngine {}
 
-impl ParakeetEngine {
-    pub fn load(model_name: &str, ort_dll_override: &str) -> Result<Self, String> {
-        let status = inspect_model(model_name);
-        if !status.installed {
-            if !status.compatible {
-                return Err(format!(
-                    "Model '{}' has incompatible config.json schema. Re-download the onnx-asr-v0.13 pack.",
-                    model_name
-                ));
-            }
+#[cfg(windows)]
+fn installed_model_dir(model_name: &str) -> Result<PathBuf, String> {
+    let status = inspect_model(model_name);
+    if !status.installed {
+        if !status.compatible {
             return Err(format!(
-                "Model '{}' is not installed in {} (missing: {}).",
-                model_name,
-                status.dir.display(),
-                status.missing.join(", ")
+                "Model '{}' has incompatible config.json schema. Re-download the onnx-asr-v0.13 pack.",
+                model_name
             ));
         }
+        return Err(format!(
+            "Model '{}' is not installed in {} (missing: {}).",
+            model_name,
+            status.dir.display(),
+            status.missing.join(", ")
+        ));
+    }
+    Ok(status.dir)
+}
+
+impl ParakeetEngine {
+    pub fn load(model_name: &str, ort_dll_override: &str) -> Result<Self, String> {
+        #[cfg(unix)]
+        let dir = config::onnx_model_dir(model_name);
+        #[cfg(windows)]
+        let dir = installed_model_dir(model_name)?;
         let dll_path = find_onnxruntime_dll(ort_dll_override).ok_or_else(|| {
-            "onnxruntime.dll not found. Place onnxruntime.dll next to utterleaf-rs.exe or set ort_path in Settings.".to_string()
+            "ONNX Runtime library missing. Configure a local runtime path or place the runtime beside the executable.".to_string()
         })?;
 
         let api = OrtApiTable::load(&dll_path)?;
-        let (vocab, blank_idx) = load_vocab(&status.dir.join("vocab.txt"))?;
-        let subsampling_factor = parse_subsampling_factor(&status.dir.join("config.json"));
+        #[cfg(unix)]
+        let ((vocab, blank_idx), subsampling_factor) = {
+            let config = crate::verified_model::read(&dir.join("config.json"))?;
+            let vocab = crate::verified_model::read(&dir.join("vocab.txt"))?;
+            (parse_vocab(std::str::from_utf8(&vocab).map_err(|_| "Invalid vocabulary")?)?,
+             subsampling(std::str::from_utf8(&config).map_err(|_| "Invalid config")?))
+        };
+        #[cfg(windows)]
+        let ((vocab, blank_idx), subsampling_factor) = (
+            load_vocab(&dir.join("vocab.txt"))?, parse_subsampling_factor(&dir.join("config.json")),
+        );
 
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = (cpus / 2).clamp(2, 8) as i32;
@@ -558,15 +683,15 @@ impl ParakeetEngine {
             };
 
             let load_all = || -> Result<(OrtSessionPtr, OrtSessionPtr, OrtSessionPtr), String> {
-                let preproc = api.create_session(env, &status.dir.join("nemo128.onnx"), opts)?;
-                let encoder = match api.create_session(env, &status.dir.join("encoder-model.int8.onnx"), opts) {
+                let preproc = api.create_session(env, &dir.join("nemo128.onnx"), opts)?;
+                let encoder = match api.create_session(env, &dir.join("encoder-model.int8.onnx"), opts) {
                     Ok(s) => s,
                     Err(e) => {
                         api.release_session(preproc);
                         return Err(e);
                     }
                 };
-                let decoder = match api.create_session(env, &status.dir.join("decoder_joint-model.int8.onnx"), opts) {
+                let decoder = match api.create_session(env, &dir.join("decoder_joint-model.int8.onnx"), opts) {
                     Ok(s) => s,
                     Err(e) => {
                         api.release_session(encoder);
@@ -635,15 +760,11 @@ impl ParakeetEngine {
             return Ok(TranscribeResult::default());
         }
 
-        // Chunk very long audio (>25s) cleanly into 24s windows with zero dropped samples
-        const MAX_CHUNK: usize = SAMPLE_RATE * 24;
         if audio.len() > MAX_CHUNK {
             let mut all_text = Vec::new();
             let mut all_words = Vec::new();
-            let mut offset = 0usize;
-            while offset < audio.len() {
-                let end = (offset + MAX_CHUNK).min(audio.len());
-                let res = self.transcribe_chunk(&audio[offset..end])?;
+            for (offset, chunk) in chunks(audio) {
+                let res = self.transcribe_chunk(&chunk)?;
                 let base_sec = offset as f32 / SAMPLE_RATE as f32;
                 if !res.text.is_empty() {
                     all_text.push(res.text);
@@ -653,7 +774,6 @@ impl ParakeetEngine {
                     w.end += base_sec;
                     all_words.push(w);
                 }
-                offset = end;
             }
             return Ok(TranscribeResult {
                 text: all_text.join(" "),
@@ -905,6 +1025,23 @@ impl Drop for ParakeetEngine {
     }
 }
 
+/// Longest piece given to the model at once.
+const MAX_CHUNK: usize = SAMPLE_RATE * 24;
+/// The preprocessor rejects a few milliseconds of audio, which failed the
+/// whole take when it was what remained after the last full chunk.
+const MIN_CHUNK: usize = SAMPLE_RATE / 2;
+
+// Split long audio with no samples dropped, padding a short remainder.
+fn chunks(audio: &[f32]) -> impl Iterator<Item = (usize, Cow<'_, [f32]>)> {
+    audio.chunks(MAX_CHUNK).enumerate().map(|(i, chunk)| {
+        let mut chunk = Cow::Borrowed(chunk);
+        if chunk.len() < MIN_CHUNK {
+            chunk.to_mut().resize(MIN_CHUNK, 0.0);
+        }
+        (i * MAX_CHUNK, chunk)
+    })
+}
+
 #[inline]
 fn argmax(slice: &[f32]) -> usize {
     let mut best_idx = 0usize;
@@ -918,9 +1055,14 @@ fn argmax(slice: &[f32]) -> usize {
     best_idx
 }
 
+#[cfg(any(windows, test))]
 fn load_vocab(path: &Path) -> Result<(Vec<String>, i32), String> {
-    const MAX_VOCAB_ID: usize = 250_000;
     let content = std::fs::read_to_string(path).map_err(|e| format!("Could not read vocab.txt: {e}"))?;
+    parse_vocab(&content)
+}
+
+fn parse_vocab(content: &str) -> Result<(Vec<String>, i32), String> {
+    const MAX_VOCAB_ID: usize = 250_000;
     let mut pairs: Vec<(usize, String)> = Vec::with_capacity(2048);
     let mut max_id = 0usize;
     let mut blank_idx: Option<i32> = None;
@@ -952,10 +1094,15 @@ fn load_vocab(path: &Path) -> Result<(Vec<String>, i32), String> {
     Ok((vocab, blank))
 }
 
+#[cfg(windows)]
 fn parse_subsampling_factor(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 8;
     };
+    subsampling(&text)
+}
+
+fn subsampling(text: &str) -> usize {
     if let Some(pos) = text.find("subsampling_factor") {
         let tail = &text[pos..];
         if let Some(colon) = tail.find(':') {
@@ -1011,11 +1158,18 @@ fn assemble_words(
                 cur_end = en;
             }
         } else {
+            // Punctuation can arrive after a long pause. Such a late mark
+            // says nothing about when the word ended.
+            let late_mark = !cur_word.is_empty()
+                && st > cur_end + 0.5
+                && !piece.chars().any(char::is_alphanumeric);
             if cur_word.is_empty() {
                 cur_start = st;
             }
             cur_word.push_str(piece);
-            cur_end = en;
+            if !late_mark {
+                cur_end = en;
+            }
         }
     }
     if !cur_word.is_empty() {
@@ -1047,7 +1201,7 @@ mod tests {
             "!".into(),
             "<blk>".into(),
         ];
-        let res = assemble_words(&vocab, &[1, 2, 3, 4, 5], &[0, 2, 4, 6, 8], &[2, 3, 6, 8, 9], 8);
+        let res = assemble_words(&vocab, &[1, 2, 3, 4, 5], &[0, 2, 4, 6, 90], &[2, 3, 6, 8, 91], 8);
         assert_eq!(res.text, "Hello, world!");
         assert_eq!(res.words.len(), 2);
         assert_eq!(res.words[0].word, "Hello,");
@@ -1055,7 +1209,14 @@ mod tests {
         assert!((res.words[0].end - 0.24).abs() < 1e-5);
         assert_eq!(res.words[1].word, "world!");
         assert!((res.words[1].start - 0.32).abs() < 1e-5);
-        assert!((res.words[1].end - 0.72).abs() < 1e-5);
+        assert!((res.words[1].end - 0.64).abs() < 1e-5, "late punctuation");
+    }
+
+    #[test]
+    fn a_short_remainder_is_padded_instead_of_failing_the_take() {
+        let audio = vec![0.1; MAX_CHUNK + 160];
+        let pieces: Vec<_> = chunks(&audio).map(|(at, c)| (at, c.len())).collect();
+        assert_eq!(pieces, [(0, MAX_CHUNK), (MAX_CHUNK, MIN_CHUNK)]);
     }
 
     #[test]

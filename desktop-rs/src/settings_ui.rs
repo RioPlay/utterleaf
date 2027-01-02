@@ -1600,7 +1600,7 @@ pub fn run_settings_window(
     unsafe {
         let hinst = win32::GetModuleHandleW(std::ptr::null());
         let cls_name = win32::to_wide("UtterleafRustSettingsV1");
-        let icon = tray::create_leaf_icon(C_EMERALD);
+        let icon = tray::create_brand_icon(tray::TrayStatus::Ready);
         let wc = win32::WNDCLASSEXW {
             cb_size: std::mem::size_of::<win32::WNDCLASSEXW>() as u32,
             style: win32::CS_HREDRAW | win32::CS_VREDRAW,

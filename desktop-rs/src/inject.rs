@@ -13,6 +13,8 @@ pub struct LastDelivery {
     pub target_hwnd: usize,
     pub delivered_at: Instant,
     pub char_len: usize,
+    /// Whether the text before this delivery still needed a separating space.
+    pub space_before: bool,
 }
 
 impl LastDelivery {
@@ -135,53 +137,81 @@ fn send_inputs(inputs: &[win32::INPUT]) -> bool {
         || unsafe { win32::SendInput(count, inputs.as_ptr(), std::mem::size_of::<win32::INPUT>() as i32) == count }
 }
 
-fn release_modifiers() -> bool {
-    let inputs = modifier_inputs(|vk| unsafe { win32::GetAsyncKeyState(vk as i32) < 0 });
-    if inputs.is_empty() {
-        return true;
-    }
-    if !send_inputs(&inputs) {
-        return false;
-    }
-    std::thread::sleep(Duration::from_millis(8));
-    true
+// Win32 serializes one SendInput batch. Put the modifier releases in the same
+// batch as delivery so physical key events cannot land between them.
+fn delivery_inputs(
+    payload: &[win32::INPUT],
+    held: impl Fn(u16) -> bool,
+) -> Vec<win32::INPUT> {
+    let mut inputs = modifier_inputs(held);
+    inputs.extend_from_slice(payload);
+    inputs
 }
 
-/// Paste text into the active window via clipboard + Ctrl+V, optionally restoring prior clipboard text.
-pub fn paste_text(text: &str, restore_clipboard: bool) -> bool {
+fn os_delivery_inputs(payload: &[win32::INPUT]) -> Vec<win32::INPUT> {
+    // Each vk is a Win32 virtual-key constant from modifier_inputs.
+    delivery_inputs(payload, |vk| unsafe { win32::GetAsyncKeyState(i32::from(vk)) < 0 })
+}
+
+// Clipboard I/O may block, so recheck focus after publication.
+fn paste_if_focused(
+    focused: impl Fn() -> bool,
+    publish: impl FnOnce() -> bool,
+    send: impl FnOnce() -> bool,
+) -> bool {
+    focused() && publish() && focused() && send()
+}
+
+fn target_is_foreground(expected_hwnd: usize) -> bool {
+    // GetForegroundWindow takes no arguments and returns a handle or null.
+    expected_hwnd != 0 && unsafe { win32::GetForegroundWindow() as usize == expected_hwnd }
+}
+
+/// Paste into the window captured at the start of the take.
+pub fn paste_text(text: &str, restore_clipboard: bool, expected_hwnd: usize) -> bool {
     if text.is_empty() {
         return true;
     }
-    let previous = if restore_clipboard { read_clipboard_text() } else { None };
-    if !write_clipboard_text(text) {
-        return false;
-    }
-    let seq_after_write = unsafe { win32::GetClipboardSequenceNumber() };
 
-    if !release_modifiers() {
-        return false;
-    }
+    let focused = || target_is_foreground(expected_hwnd);
     let paste_keys = [
         key_vk_input(win32::VK_CONTROL, 0),
         key_vk_input(b'V' as u16, 0),
         key_vk_input(b'V' as u16, win32::KEYEVENTF_KEYUP),
         key_vk_input(win32::VK_CONTROL, win32::KEYEVENTF_KEYUP),
     ];
-    if !send_inputs(&paste_keys) {
-        return false;
-    }
+    let mut restore = None;
+    let pasted = paste_if_focused(
+        focused,
+        || {
+            let previous = if restore_clipboard { read_clipboard_text() } else { None };
+            if !focused() || !write_clipboard_text(text) {
+                return false;
+            }
+            if let Some(previous) = previous {
+                // Take the sequence number for the clipboard content just published.
+                restore = Some((previous, unsafe { win32::GetClipboardSequenceNumber() }));
+            }
+            true
+        },
+        || {
+            let batch = os_delivery_inputs(&paste_keys);
+            focused() && send_inputs(&batch)
+        },
+    );
 
-    if let Some(prev) = previous {
+    if let Some((previous, sequence)) = restore {
         std::thread::spawn(move || {
+            // A partial batch may already have queued Ctrl+V.
             std::thread::sleep(Duration::from_millis(140));
-            // Only restore if nobody else modified the clipboard since our write
-            let seq_now = unsafe { win32::GetClipboardSequenceNumber() };
-            if seq_now == seq_after_write {
-                let _ = write_clipboard_text(&prev);
+            // Only restore if nobody else modified the clipboard since our write.
+            let current = unsafe { win32::GetClipboardSequenceNumber() };
+            if current == sequence {
+                let _ = write_clipboard_text(&previous);
             }
         });
     }
-    true
+    pasted
 }
 
 /// Stream confirmed Unicode text directly into the verified foreground window via `SendInput`.
@@ -215,7 +245,7 @@ fn replace_tail(delete: usize, text: &str, expected_hwnd: usize) -> bool {
     if delete > 4000 || expected_hwnd == 0 {
         return false;
     }
-    let focused = || unsafe { win32::GetForegroundWindow() as usize == expected_hwnd };
+    let focused = || target_is_foreground(expected_hwnd);
     if !focused() {
         return false;
     }
@@ -236,8 +266,11 @@ fn replace_tail(delete: usize, text: &str, expected_hwnd: usize) -> bool {
             inputs.push(key_unicode_input(unit, win32::KEYEVENTF_KEYUP));
         }
     }
-    // Keep deletion and insertion together, rechecking after modifier release.
-    inputs.is_empty() || (release_modifiers() && focused() && send_inputs(&inputs))
+    if inputs.is_empty() {
+        return true;
+    }
+    let batch = os_delivery_inputs(&inputs);
+    focused() && send_inputs(&batch)
 }
 
 fn key_vk_input(vk: u16, flags: u32) -> win32::INPUT {
@@ -275,6 +308,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paste_checks_focus_before_clipboard_and_before_dispatch() {
+        use std::cell::Cell;
+
+        assert!(!paste_if_focused(|| false, || panic!("unexpected clipboard write"), || {
+            panic!("unexpected paste")
+        }));
+
+        let focused = Cell::new(true);
+        assert!(!paste_if_focused(
+            || focused.get(),
+            || {
+                focused.set(false);
+                true
+            },
+            || panic!("paste after focus moved"),
+        ));
+
+        let sent = Cell::new(false);
+        assert!(paste_if_focused(
+            || true,
+            || true,
+            || {
+                sent.set(true);
+                true
+            },
+        ));
+        assert!(sent.get());
+    }
+
+    #[test]
     fn tail_keeps_shared_utf8_prefix_and_counts_scalars() {
         assert_eq!(tail_edit("hello", "hello"), (0, ""));
         assert_eq!(tail_edit("hello", "hello world"), (0, " world"));
@@ -283,6 +346,35 @@ mod tests {
         assert_eq!(tail_edit("test", "Test"), (4, "Test"));
         assert!(!replace_tail(4001, "x", 1));
         assert!(!replace_tail(1, "x", 0));
+    }
+
+    #[test]
+    fn delivery_releases_ctrl_before_unicode_or_paste_in_the_same_batch() {
+        let unicode = [
+            key_unicode_input(u16::from(b's'), 0),
+            key_unicode_input(u16::from(b's'), win32::KEYEVENTF_KEYUP),
+        ];
+        let paste = [
+            key_vk_input(win32::VK_CONTROL, 0),
+            key_vk_input(u16::from(b'V'), 0),
+            key_vk_input(u16::from(b'V'), win32::KEYEVENTF_KEYUP),
+            key_vk_input(win32::VK_CONTROL, win32::KEYEVENTF_KEYUP),
+        ];
+        for payload in [&unicode[..], &paste[..]] {
+            let batch = delivery_inputs(payload, |vk| vk == win32::VK_RCONTROL);
+            assert_eq!(batch.len(), payload.len() + 1);
+            // Both constructors initialize the keyboard member of INPUT.
+            let release = unsafe { batch[0].u.ki };
+            assert_eq!(release.w_vk, win32::VK_RCONTROL);
+            assert_eq!(release.dw_flags, win32::KEYEVENTF_KEYUP | win32::KEYEVENTF_EXTENDEDKEY);
+            for (input, expected) in batch[1..].iter().zip(payload) {
+                // Both events were built as keyboard inputs above.
+                let (input, expected) = unsafe { (input.u.ki, expected.u.ki) };
+                assert_eq!((input.w_vk, input.w_scan, input.dw_flags),
+                           (expected.w_vk, expected.w_scan, expected.dw_flags));
+            }
+            assert_eq!(delivery_inputs(payload, |_| false).len(), payload.len());
+        }
     }
 
     #[test]

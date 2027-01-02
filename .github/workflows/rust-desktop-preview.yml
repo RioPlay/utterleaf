@@ -1,0 +1,53 @@
+name: Rust desktop preview
+
+on:
+  push:
+    branches: [feat/windows-rust-preview]
+    paths:
+      - 'desktop-rs/**'
+      - 'packaging/utterleaf.ico'
+      - '.github/workflows/rust-desktop-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop-rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test Rust desktop
+        run: |
+          rustc -vV
+          cargo test --locked --lib
+
+      - name: Verify and extract the CPU runtime wheel
+        run: |
+          $runtimeArchive = Join-Path $env:RUNNER_TEMP 'utterleaf-ort.zip'
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'utterleaf-ort'
+          Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/bb/e2/6feb3a43517aaf2b1bf7e46897ba5eb81a29717f7d7901420614d5ee4653/onnxruntime-1.28.0-cp314-cp314-win_amd64.whl' -OutFile $runtimeArchive
+          if ((Get-FileHash -LiteralPath $runtimeArchive -Algorithm SHA256).Hash -ne 'F2A3B9E30CE880D4CA54999CB313569E36DA4F62EEFE25F87BE18F43E9A3A4D5') {
+              throw 'ONNX Runtime wheel did not match its reviewed hash.'
+          }
+          Expand-Archive -LiteralPath $runtimeArchive -DestinationPath $runtimeDir
+
+      - name: Build the unsigned preview
+        run: |
+          .\build-preview.ps1 -RuntimeDir (Join-Path $env:RUNNER_TEMP 'utterleaf-ort\onnxruntime')
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Utterleaf-rust-windows-x64
+          path: |
+            desktop-rs/target/preview/Utterleaf-rust-windows-x64.zip
+            desktop-rs/target/preview/ARCHIVE-SHA256.txt
+          if-no-files-found: error
