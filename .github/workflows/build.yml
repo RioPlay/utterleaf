@@ -226,3 +226,32 @@ jobs:
         with:
           name: Utterleaf-${{ runner.os }}
           path: dist/
+
+  linux-rust:
+    name: linux-rust (ubuntu-24.04)
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop-rs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the Linux desktop libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libgtk-4-dev dbus-daemon xvfb
+      - name: Test the tray app and its settings window
+        run: |
+          cargo test --locked --lib
+          xvfb-run -a cargo test --locked --bin utterleaf-settings --features linux-settings
+      - name: Build with the hash-verified ONNX Runtime and archive
+        run: |
+          curl --fail --silent --show-error --location --max-time 60 --output "$RUNNER_TEMP/runtime.zip" \
+            https://files.pythonhosted.org/packages/03/88/9432428273356ad3c8aa01f52c1b3e7f53c4c0192748f41ad983872b436b/onnxruntime-1.28.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+          bash build-linux.sh "$RUNNER_TEMP/runtime.zip"
+          tar -czf target/Utterleaf-rs-linux-x64.tar.gz -C target Utterleaf-linux-x64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Utterleaf-rs-Linux
+          path: desktop-rs/target/Utterleaf-rs-linux-x64.tar.gz
+          if-no-files-found: error

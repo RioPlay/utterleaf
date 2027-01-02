@@ -2,7 +2,11 @@ name: Rust portable engine
 
 on:
   push:
-    branches: [feat/rust-cross-platform]
+    branches: [main]
+    paths:
+      - 'desktop-rs/**'
+      - '.github/workflows/rust-portable-engine.yml'
+  pull_request:
     paths:
       - 'desktop-rs/**'
       - '.github/workflows/rust-portable-engine.yml'
