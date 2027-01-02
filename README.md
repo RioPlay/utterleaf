@@ -37,19 +37,21 @@ and current limits](docs/mobile.md) · [Keyboard roadmap](docs/mobile-roadmap.md
 
 ## Download
 
-Desktop archives include Python. Extract the **whole archive**, then open Utterleaf.
+Desktop archives include Python, except the native Rust one. Extract the **whole archive**, then open Utterleaf.
 On Android, install the signed APK and follow its keyboard setup.
 
 | Platform | Download | Setup |
 | --- | --- | --- |
 | Windows x64 | [Windows ZIP](https://github.com/RioPlay/utterleaf/releases/latest/download/Utterleaf-windows-x64-cpu.zip) | Open `Utterleaf/utterleaf.exe` |
 | macOS Apple Silicon | [macOS archive](https://github.com/RioPlay/utterleaf/releases/latest/download/Utterleaf-macos-arm64.tar.gz) | [Permissions & launch](docs/installation.md#macos) |
-| Linux x64 | [Linux archive](https://github.com/RioPlay/utterleaf/releases/latest/download/Utterleaf-linux-x64.tar.gz) | [X11 setup](docs/installation.md#linux) · [Wayland setup](docs/wayland.md) |
+| Linux x64, KDE Plasma on Wayland | [Native Rust archive](https://github.com/RioPlay/utterleaf/releases/latest/download/Utterleaf-rs-linux-x64.tar.gz) | Open `Utterleaf-linux-x64/utterleaf` · [Guide](desktop-rs/README.md#linux-tray-app-developer-build) |
+| Linux x64, X11 and other desktops | [Linux archive](https://github.com/RioPlay/utterleaf/releases/latest/download/Utterleaf-linux-x64.tar.gz) | [X11 setup](docs/installation.md#linux) · [Wayland setup](docs/wayland.md) |
 | Android ARM64 / x86_64 | [Signed Android 0.1.0 APK](https://github.com/RioPlay/utterleaf/releases/download/android-v0.1.0/Utterleaf-Android-0.1.0.apk) | [Setup & current limits](docs/mobile.md) |
 
 Linux builds target Ubuntu 24.04 or compatible distributions. Downloads are
-unsigned on desktop; the Android APK is signed. macOS is not notarized. Wayland needs manual shortcut/paste setup and
-XWayland; native desktop dictation is still being validated.
+unsigned on desktop; the Android APK is signed. macOS is not notarized. On KDE Plasma
+the native Rust app asks for its shortcut and copies text for you to paste. Other
+Wayland desktops need manual shortcut and paste setup and XWayland.
 [Release notes & checksums](https://github.com/RioPlay/utterleaf/releases/latest).
 The separate Windows RC, once published, is a prerelease and does not replace
 these stable `latest` downloads.
