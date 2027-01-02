@@ -36,8 +36,26 @@ fn main() {
         [flag, wav, model] if flag == "--transcribe-wav" && matches!(model.to_str(), Some("parakeet-v2" | "parakeet-v3")) => {
             utterleaf_core::file_transcription::run_transcribe_wav(Path::new(wav), model.to_str())
         }
+        #[cfg(target_os = "linux")]
+        [flag, model]
+            if flag == "--download-model"
+                && matches!(model.to_str(), Some("parakeet-v2" | "parakeet-v3")) =>
+        {
+            match utterleaf_core::linux::model::install(model.to_str().unwrap_or_default()) {
+                Ok(()) => {
+                    println!("Model verified and installed");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
         _ => {
             eprintln!("Usage: utterleaf-rs-cli --version | --doctor | --transcribe-wav <file> [parakeet-v2|parakeet-v3]");
+            #[cfg(target_os = "linux")]
+            eprintln!("       utterleaf-rs-cli --download-model parakeet-v2|parakeet-v3");
             2
         }
     };

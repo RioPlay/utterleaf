@@ -82,24 +82,13 @@ impl Worker {
                     return;
                 }
             };
-            let vocab = config::parse_vocabulary(&config::load_vocabulary_text());
-            let snippets = config::parse_snippets(&config::load_snippets_text());
-            let options = PolishOptions {
-                vocab: &vocab,
-                snippets: &snippets,
-                text_cleanup: cfg.text_cleanup,
-                remove_fillers: cfg.remove_fillers,
-                fix_corrections: cfg.fix_corrections,
-                output_format: &cfg.output_format,
-                ..Default::default()
-            };
             if results_tx.send(Ok(String::new())).is_err() {
                 return;
             }
             while let Ok(samples) = takes.recv() {
                 let text = engine
                     .transcribe(&samples)
-                    .map(|result| clean(result.text, &options))
+                    .map(|result| personalize(result.text))
                     .map_err(|_| "Could not transcribe this take");
                 if results_tx.send(text).is_err() {
                     break;
@@ -113,6 +102,23 @@ impl Worker {
             restart: Self::start,
         }
     }
+}
+
+/// Read for every take, so saved preferences apply without reloading the model.
+fn personalize(raw: String) -> String {
+    let cfg = config::load_config();
+    let vocab = config::parse_vocabulary(&config::load_vocabulary_text());
+    let snippets = config::parse_snippets(&config::load_snippets_text());
+    let options = PolishOptions {
+        vocab: &vocab,
+        snippets: &snippets,
+        text_cleanup: cfg.text_cleanup,
+        remove_fillers: cfg.remove_fillers,
+        fix_corrections: cfg.fix_corrections,
+        output_format: &cfg.output_format,
+        ..Default::default()
+    };
+    clean(raw, &options)
 }
 
 // A release-only backend never edits earlier takes. Preserve spoken edit
@@ -547,6 +553,30 @@ mod tests {
         app.shortcut(false, at);
         app.tick(at + TAIL);
         assert_eq!(app.status(), Status::Processing);
+    }
+
+    /// Runs itself again with its own data folder, because the folder comes
+    /// from the environment that every test shares.
+    #[test]
+    fn saved_words_apply_to_the_next_take() {
+        const NAME: &str = "dictation::tests::saved_words_apply_to_the_next_take";
+        const FOLDER: &str = "UTTERLEAF_DATA_DIR";
+        let root = std::env::temp_dir().join(format!("utterleaf-words-{}", std::process::id()));
+        if std::env::var_os("UTTERLEAF_TEST_CHILD").is_some() {
+            assert_eq!(personalize("I like utter leaf".into()), "I like utter leaf.");
+            config::save_vocabulary_text("utter leaf = Utterleaf").unwrap();
+            assert_eq!(personalize("I like utter leaf".into()), "I like Utterleaf.");
+            return;
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(FOLDER, &root)
+            .env("UTTERLEAF_TEST_CHILD", "1")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(status.success());
     }
 
     #[test]

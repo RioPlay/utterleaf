@@ -17,6 +17,16 @@ path = "src/main.rs"
 name = "utterleaf-rs-cli"
 path = "src/cli.rs"
 
+# The Linux settings window. Only this program links GTK 4, and only on request:
+# cargo build --features linux-settings
+[[bin]]
+name = "utterleaf-settings"
+path = "src/linux_settings/main.rs"
+required-features = ["linux-settings"]
+
+[features]
+linux-settings = []
+
 [dependencies]
 # Zero external Cargo dependencies: pure Rust std + Win32 C ABI + dynamic onnxruntime.dll C API.
 

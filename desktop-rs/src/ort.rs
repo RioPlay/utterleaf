@@ -33,7 +33,7 @@ const MAX_TOKENS_PER_STEP: usize = 10;
 // Exact immutable OrtApi vtable slot indices (verified against onnxruntime_c_api.h).
 const SLOT_GET_ERROR_MESSAGE: usize = 2;
 const SLOT_CREATE_ENV: usize = 3;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 const SLOT_CREATE_SESSION: usize = 7;
 const SLOT_RUN: usize = 9;
 const SLOT_CREATE_SESSION_OPTIONS: usize = 10;
@@ -217,8 +217,6 @@ unsafe extern "C" {
 
 #[cfg(windows)]
 type OrtPathChar = u16;
-#[cfg(all(unix, not(target_os = "macos")))]
-type OrtPathChar = c_char;
 
 /// Owns the native library for the entire lifetime of its ORT function table.
 struct RuntimeLibrary(*mut c_void);
@@ -391,7 +389,7 @@ impl OrtApiTable {
 
     // Keep verified bytes alive through CreateSessionFromArray. Reopening the
     // model by path here would let a file swap bypass verification.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
         let bytes = crate::verified_model::read(path)?;
         let mut session = std::ptr::null_mut();
@@ -404,18 +402,12 @@ impl OrtApiTable {
         Ok(session)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     unsafe fn create_session(&self, env: OrtEnvPtr, path: &Path, opts: OrtSessionOptionsPtr) -> Result<OrtSessionPtr, String> {
         unsafe {
             let f: unsafe extern "system" fn(OrtEnvPtr, *const OrtPathChar, OrtSessionOptionsPtr, *mut OrtSessionPtr) -> OrtStatusPtr =
                 std::mem::transmute(self.slot(SLOT_CREATE_SESSION));
-            #[cfg(windows)]
             let native_path = win32::to_wide(&path.to_string_lossy());
-            #[cfg(unix)]
-            let native_path = {
-                use std::os::unix::ffi::OsStrExt;
-                CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?
-            };
             let mut sess = std::ptr::null_mut();
             self.check(f(env, native_path.as_ptr(), opts, &mut sess))?;
             Ok(sess)
@@ -626,7 +618,7 @@ pub struct ParakeetEngine {
 
 unsafe impl Send for ParakeetEngine {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn installed_model_dir(model_name: &str) -> Result<PathBuf, String> {
     let status = inspect_model(model_name);
     if !status.installed {
@@ -648,23 +640,23 @@ fn installed_model_dir(model_name: &str) -> Result<PathBuf, String> {
 
 impl ParakeetEngine {
     pub fn load(model_name: &str, ort_dll_override: &str) -> Result<Self, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let dir = config::onnx_model_dir(model_name);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         let dir = installed_model_dir(model_name)?;
         let dll_path = find_onnxruntime_dll(ort_dll_override).ok_or_else(|| {
             "ONNX Runtime library missing. Configure a local runtime path or place the runtime beside the executable.".to_string()
         })?;
 
         let api = OrtApiTable::load(&dll_path)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let ((vocab, blank_idx), subsampling_factor) = {
             let config = crate::verified_model::read(&dir.join("config.json"))?;
             let vocab = crate::verified_model::read(&dir.join("vocab.txt"))?;
             (parse_vocab(std::str::from_utf8(&vocab).map_err(|_| "Invalid vocabulary")?)?,
              subsampling(std::str::from_utf8(&config).map_err(|_| "Invalid config")?))
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         let ((vocab, blank_idx), subsampling_factor) = (
             load_vocab(&dir.join("vocab.txt"))?, parse_subsampling_factor(&dir.join("config.json")),
         );
@@ -1063,7 +1055,7 @@ fn argmax(slice: &[f32]) -> usize {
     best_idx
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(windows, test))]
 fn load_vocab(path: &Path) -> Result<(Vec<String>, i32), String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("Could not read vocab.txt: {e}"))?;
     parse_vocab(&content)
@@ -1102,7 +1094,7 @@ fn parse_vocab(content: &str) -> Result<(Vec<String>, i32), String> {
     Ok((vocab, blank))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn parse_subsampling_factor(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 8;

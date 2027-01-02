@@ -2,6 +2,7 @@
 //! at onnx-asr-v0.13. Verify each owned buffer before parsing or inference.
 use std::{fs::File, io::Read, path::Path};
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn CC_SHA256(data: *const u8, len: u32, digest: *mut u8) -> *mut u8;
 }
@@ -49,19 +50,33 @@ fn pin(pack: &str, file: &str) -> Option<(u32, &'static str)> {
     })
 }
 
-fn matches_hash(bytes: &[u8], expected: &str) -> bool {
-    let Ok(len) = u32::try_from(bytes.len()) else {
-        return false;
-    };
+#[cfg(target_os = "linux")]
+pub fn size(pack: &str, file: &str) -> Option<u64> {
+    pin(pack, file).map(|(len, _)| len.into())
+}
+
+#[cfg(target_os = "macos")]
+fn digest(bytes: &[u8]) -> Option<[u8; 32]> {
+    let len = u32::try_from(bytes.len()).ok()?;
     let mut digest = [0; 32];
     // CommonCrypto consumes exactly len bytes and writes a 32-byte SHA-256.
     let result = unsafe { CC_SHA256(bytes.as_ptr(), len, digest.as_mut_ptr()) };
-    !result.is_null()
-        && digest
+    (!result.is_null()).then_some(digest)
+}
+
+#[cfg(target_os = "linux")]
+fn digest(bytes: &[u8]) -> Option<[u8; 32]> {
+    Some(crate::linux::sha256::digest(bytes))
+}
+
+fn matches_hash(bytes: &[u8], expected: &str) -> bool {
+    digest(bytes).is_some_and(|digest| {
+        digest
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
             == expected
+    })
 }
 
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {

@@ -17,8 +17,8 @@ fn main() {
     utterleaf_core::macos::run();
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn main() {
-    eprintln!("Utterleaf's desktop interface requires Windows or macOS. Use utterleaf-rs-cli for offline WAV transcription.");
-    std::process::exit(2);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    std::process::exit(utterleaf_core::linux::run(&args));
 }
