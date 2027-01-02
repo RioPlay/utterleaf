@@ -254,8 +254,9 @@ desktop's own shortcut editor.
 - **Reset to defaults** also waits for **Save**. It keeps vocabulary, snippets
   and downloaded models.
 - **Test microphone** opens the chosen input for up to ten seconds, shows its
-  level and keeps nothing. If a chosen microphone is unplugged, the sound server
-  uses the default one.
+  level and keeps nothing.
+- A chosen microphone that is not connected stops the recording from starting,
+  rather than falling back to another input.
 - Start at login is `~/.config/autostart/org.utterleaf.Utterleaf.desktop`.
 
 The window is a separate program, `utterleaf-settings`, so GTK never loads into

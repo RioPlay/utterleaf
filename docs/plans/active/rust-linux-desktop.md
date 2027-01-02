@@ -21,6 +21,11 @@
 - **Non-goals:** live typing, wlroots compositors without the portals.
 - **Stop:** once a real KDE Plasma take is confirmed by the user.
 
+## Release
+
+Tagged builds publish `Utterleaf-rs-linux-x64.tar.gz` beside the Python archive.
+It suits KDE Plasma on Wayland. The Python archive still serves X11 and GNOME.
+
 ## Retiring Python on Linux
 
 Keep shipping the Python archive until this app has confirmed takes on GNOME and KDE. GNOME needs another way to reach
