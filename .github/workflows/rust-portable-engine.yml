@@ -36,11 +36,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libgtk-4-dev dbus-daemon xvfb
       - name: Test and build the CLI
         run: |
           cargo test --locked --lib
           cargo build --release --locked --bin utterleaf-rs-cli
-      - name: Verify native ONNX Runtime loading and package the macOS app
+      - name: Test the settings window
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --locked --bin utterleaf-settings --features linux-settings
+      - name: Verify native ONNX Runtime loading and package the desktop app
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -65,7 +71,17 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then
             bash build-macos.sh "$scratch/runtime.zip"
             ditto -c -k --keepParent target/Utterleaf.app target/Utterleaf-macOS-arm64.zip
+          else
+            bash build-linux.sh "$scratch/runtime.zip"
+            tar -czf target/Utterleaf-linux-x64.tar.gz -C target Utterleaf-linux-x64
           fi
+      - name: Upload Linux x64 app
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Utterleaf-linux-x64
+          path: desktop-rs/target/Utterleaf-linux-x64.tar.gz
+          if-no-files-found: error
       - name: Upload ad-hoc signed Apple Silicon app
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
