@@ -62,8 +62,16 @@ impl Portal {
     }
 
     fn identify(&mut self, bus: &mut Bus) -> io::Result<()> {
-        bus.bus_call("StartServiceByName", vec![SERVICE.into(), 0u32.into()])?;
-        let owner = bus.bus_call("GetNameOwner", vec![SERVICE.into()])?;
+        let owner = |bus: &mut Bus| bus.bus_call("GetNameOwner", vec![SERVICE.into()]);
+        let owner = match owner(bus) {
+            // Only start a portal that is not running. Asking for a running one
+            // still fails when no service file describes it.
+            Err(e) if dbus::refused(&e) => {
+                bus.bus_call("StartServiceByName", vec![SERVICE.into(), 0u32.into()])?;
+                owner(bus)?
+            }
+            other => other?,
+        };
         self.owner = owner
             .first()
             .and_then(Value::str)
